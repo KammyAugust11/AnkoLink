@@ -434,6 +434,9 @@ pub struct DesktopState {
     pub remote_approval_enabled: bool,
     pub remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode,
     pub legacy_api_enabled: bool,
+    /// MCP 只读端点（`/agent/v1/mcp`）总开关，默认关闭；旧状态文件缺失时按关加载。
+    #[serde(default)]
+    pub mcp_enabled: bool,
     pub permission_mode: String,
     pub capabilities: Vec<String>,
     pub agent_token_ref: Option<String>,
@@ -455,6 +458,7 @@ impl Default for DesktopState {
             remote_approval_enabled: false,
             remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode::default(),
             legacy_api_enabled: false,
+            mcp_enabled: false,
             permission_mode: "request_approval".into(),
             capabilities: vec![],
             agent_token_ref: None,

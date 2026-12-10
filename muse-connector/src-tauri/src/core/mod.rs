@@ -13,6 +13,7 @@ pub(crate) mod handle;
 mod index_storage;
 #[cfg(windows)]
 pub(crate) mod job;
+pub(crate) mod mcp;
 pub mod path_guard;
 pub(crate) mod remote_approval;
 pub(crate) mod remote_approval_api;

@@ -272,6 +272,32 @@ export default function Settings({
         <CardContent className="flex flex-col gap-5">
           <Field orientation="horizontal">
             <FieldContent>
+              <FieldLabel htmlFor="mcp-enabled">{t("MCP 只读端点")}</FieldLabel>
+              <FieldDescription>
+                {t("开启后，支持 Model Context Protocol 的客户端可通过 MCP 专用令牌只读访问已授权文件夹；不提供写入与命令执行。")}
+              </FieldDescription>
+            </FieldContent>
+            <Switch
+              id="mcp-enabled"
+              checked={s.mcp_enabled}
+              disabled={!!busy}
+              onCheckedChange={(next) => {
+                if (next) {
+                  confirm({
+                    title: t("开启 MCP 只读端点？"),
+                    description: t("开启后，持有 MCP 专用令牌的客户端可只读访问已授权文件夹。MCP 令牌不能同时持有搜索、读取、写入或执行权限。"),
+                    action: t("确认开启"),
+                    execute: async () => (await run(t("正在开启 MCP 只读端点"), "set_mcp_enabled", { enabled: true }, t("MCP 只读端点已开启"))).ok,
+                  });
+                } else {
+                  void run(t("正在关闭 MCP 只读端点"), "set_mcp_enabled", { enabled: false }, t("MCP 只读端点已关闭"));
+                }
+              }}
+            />
+          </Field>
+
+          <Field orientation="horizontal">
+            <FieldContent>
               <FieldLabel htmlFor="legacy-api-enabled">{t("旧版 /api 接口")}</FieldLabel>
               <FieldDescription>
                 {t("仅用于兼容早期 File Bridge（/api/*），需先在「文件权限」保存指定文件夹后才可开启；MuseLink v0.1.0 及以上用户无需开启。")}

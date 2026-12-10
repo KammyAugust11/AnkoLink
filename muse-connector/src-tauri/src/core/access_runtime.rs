@@ -425,7 +425,6 @@ impl AccessRuntime {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn agent_tokens_path(&self) -> &Path {
         &self.agent_tokens_path
     }
@@ -479,15 +478,37 @@ impl AccessRuntime {
             && write_roots.iter().any(|(alias, path)| {
                 !super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
             });
+        // MCP 令牌的经典范围全关，search/read 根恒为空；其生效范围须按
+        // mcp 唯一范围单独计算（与 resolve_mcp_file_for 的授权口径一致）。
+        let mcp_only = record.scopes.mcp
+            && !record.scopes.search
+            && !record.scopes.read
+            && !record.scopes.write
+            && !record.scopes.exec;
+        let mut mcp_roots = BTreeMap::new();
+        if mcp_only {
+            if let Some(policy) = policy {
+                for op in [Operation::Read, Operation::Search] {
+                    if let Some(roots) =
+                        self.roots_for_policy_and_principal_checked(policy, &principal, op, true)
+                    {
+                        mcp_roots.extend(roots);
+                    }
+                }
+            }
+        }
+        let effective_mcp = !mcp_roots.is_empty();
         let mut union = BTreeSet::new();
         for alias in search_roots
             .keys()
             .chain(read_roots.keys())
             .chain(write_roots.keys())
+            .chain(mcp_roots.keys())
         {
             union.insert(alias.clone());
         }
-        let has_effective_grant = effective_search || effective_read || effective_write;
+        let has_effective_grant =
+            effective_search || effective_read || effective_write || effective_mcp;
         let has_pending_secret = self
             .pending_secrets
             .lock()
@@ -512,6 +533,7 @@ impl AccessRuntime {
             effective_read,
             effective_write,
             effective_exec,
+            effective_mcp,
             effective_roots: union.into_iter().collect(),
             has_effective_grant,
             has_pending_secret,
@@ -532,13 +554,46 @@ impl AccessRuntime {
             })
     }
 
+    fn principal_from_header(&self, header: Option<&str>) -> Option<AgentPrincipal> {
+        let active = self.active.read().unwrap();
+        let idx = agent_tokens::authenticate_index(&active.tokens, header)?;
+        Some(AgentPrincipal::from_record(&active.tokens[idx].record))
+    }
+
     pub(crate) fn authenticate_agent_readonly(
         &self,
         header: Option<&str>,
     ) -> Option<AgentPrincipal> {
-        let active = self.active.read().unwrap();
-        let idx = agent_tokens::authenticate_index(&active.tokens, header)?;
-        Some(AgentPrincipal::from_record(&active.tokens[idx].record))
+        // MCP 范围与经典 Agent API 互斥：持有 mcp 范围的令牌在经典表面一律视为未授权，
+        // 只能经 authenticate_mcp_token 走 /agent/v1/mcp。
+        self.principal_from_header(header)
+            .filter(|principal| !principal.scopes.mcp)
+    }
+
+    /// 审计归因专用：不按 mcp 范围过滤，保证 /mcp 请求的审计条目也能落到令牌 ID。
+    /// 不得用于经典表面的授权判定（那条路径走 authenticate_agent_readonly）。
+    pub(crate) fn authenticate_agent_attribution(
+        &self,
+        header: Option<&str>,
+    ) -> Option<AgentPrincipal> {
+        self.principal_from_header(header)
+    }
+
+    /// MCP 端点专用鉴权：只接受「唯一范围就是 mcp」的令牌——同时持有任一经典
+    /// 范围（search/read/write/exec）的令牌在此被拒；旧令牌存储缺失 mcp 字段
+    /// 时按 false 加载，同样无法通过。
+    pub(crate) fn authenticate_mcp_token(&self, header: Option<&str>) -> Option<AgentPrincipal> {
+        let principal = self.principal_from_header(header)?;
+        if !principal.allows_mcp()
+            || principal.scopes.search
+            || principal.scopes.read
+            || principal.scopes.write
+            || principal.scopes.exec
+        {
+            return None;
+        }
+        self.touch_token_last_used(&principal.token_id);
+        Some(principal)
     }
 
     #[cfg(test)]
@@ -629,6 +684,22 @@ impl AccessRuntime {
         self.active.read().unwrap().cancel.clone()
     }
 
+    /// MCP 范围与经典范围互斥（发行时校验）：混合令牌在两个表面都会被拒，
+    /// 不如在创建/更新时直接报错，避免运维误配出谁都用不了的令牌。
+    fn validate_scope_exclusion(
+        scopes: &super::agent_tokens::AgentTokenScopes,
+    ) -> Result<(), String> {
+        if scopes.mcp && (scopes.search || scopes.read || scopes.write || scopes.exec) {
+            return Err(crate::profile::msg(
+                "MCP 权限不能与其他权限同时勾选，请单独创建 MCP 专用令牌",
+                "The MCP permission cannot be combined with other permissions; create a dedicated MCP token",
+                "MCP権限は他の権限と同時に選択できません。MCP専用トークンを作成してください",
+                "MCP 권한은 다른 권한과 함께 선택할 수 없습니다. MCP 전용 토큰을 만드세요",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_agent_token(
         &self,
         draft: AgentTokenDraft,
@@ -645,6 +716,7 @@ impl AccessRuntime {
                 "토큰 권한을 하나 이상 선택하세요",
             ));
         }
+        Self::validate_scope_exclusion(&draft.scopes)?;
         let _requests = self.legacy_requests.write().unwrap();
         let mut active = self.active.write().unwrap();
         if !active.policy.as_ref().is_some_and(has_agent_grant) {
@@ -723,6 +795,7 @@ impl AccessRuntime {
                 "토큰 권한을 하나 이상 선택하세요",
             ));
         }
+        Self::validate_scope_exclusion(&update.scopes)?;
         let _requests = self.legacy_requests.write().unwrap();
         let mut active = self.active.write().unwrap();
         let mut next = active.tokens.clone();
@@ -992,7 +1065,22 @@ impl AccessRuntime {
         principal: &AgentPrincipal,
         op: Operation,
     ) -> Option<BTreeMap<String, PathBuf>> {
-        if !principal.allows_operation(op) {
+        self.roots_for_policy_and_principal_checked(
+            policy,
+            principal,
+            op,
+            principal.allows_operation(op),
+        )
+    }
+
+    fn roots_for_policy_and_principal_checked(
+        &self,
+        policy: &AccessPolicy,
+        principal: &AgentPrincipal,
+        op: Operation,
+        op_allowed: bool,
+    ) -> Option<BTreeMap<String, PathBuf>> {
+        if !op_allowed {
             return None;
         }
         let local = self.operation_roots(policy, op);
@@ -1137,7 +1225,36 @@ impl AccessRuntime {
         alias: &str,
         relative: &str,
     ) -> Result<super::path_guard::Resolved, &'static str> {
-        if !principal.allows_operation(op) {
+        self.resolve_agent_file_checked(
+            principal,
+            op,
+            alias,
+            relative,
+            principal.allows_operation(op),
+        )
+    }
+
+    /// MCP 工具专用解析：操作授权来自 mcp 唯一范围（经典范围检查在此不适用），
+    /// 其余根范围限定、策略授权与 path_guard 校验与经典路径完全一致。
+    pub(crate) fn resolve_mcp_file_for(
+        &self,
+        principal: &AgentPrincipal,
+        op: Operation,
+        alias: &str,
+        relative: &str,
+    ) -> Result<super::path_guard::Resolved, &'static str> {
+        self.resolve_agent_file_checked(principal, op, alias, relative, principal.allows_mcp())
+    }
+
+    fn resolve_agent_file_checked(
+        &self,
+        principal: &AgentPrincipal,
+        op: Operation,
+        alias: &str,
+        relative: &str,
+        op_allowed: bool,
+    ) -> Result<super::path_guard::Resolved, &'static str> {
+        if !op_allowed {
             return Err(ERR_NOT_AUTHORIZED);
         }
         if relative.len() > super::path_guard::MAX_RELATIVE_PATH_BYTES {
@@ -3649,6 +3766,7 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        mcp: false,
                     },
                     roots: Some(BTreeSet::from(["workspace/frontend".into()])),
                 },
@@ -3799,6 +3917,7 @@ mod tests {
                         read: true,
                         write: true,
                         exec: true,
+                        mcp: false,
                     },
                     roots: Some(BTreeSet::from(["orders".into()])),
                 },
@@ -3846,6 +3965,7 @@ mod tests {
                         read: true,
                         write: true,
                         exec: true,
+                        mcp: false,
                     },
                     roots: None,
                 },
@@ -3920,6 +4040,7 @@ mod tests {
                         read: true,
                         write: true,
                         exec: true,
+                        mcp: false,
                     },
                     roots: None,
                 },
@@ -4155,6 +4276,7 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        mcp: false,
                     },
                     roots: Some(std::collections::BTreeSet::from(["work/sub".into()])),
                 },

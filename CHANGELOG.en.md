@@ -6,6 +6,10 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+### Added
+- **Add an opt-in, read-only MCP endpoint**: when enabled, clients speaking the Model Context Protocol (2026-07-28 stateless revision) can reach authorized folders through three read-only tools — `list_dir`, `read_file`, and `search` — at `POST /agent/v1/mcp`; there is no write or command execution surface, and while disabled the endpoint answers with an empty-body 404 as if it did not exist.
+  - New `core/mcp.rs` implements the Streamable HTTP transport (`server/discover`, `tools/list`, `tools/call`; `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` header-to-body validation with Base64 sentinel decoding, `Origin` DNS-rebinding checks, batch arrays rejected, notifications answered 202 with no body, unknown methods 404 + `-32601`). Tokens gain an `mcp` permission that is mutually exclusive with the classic permissions (enforced at issuance and verification; legacy stores without the field load as denied); every traversed entry is re-canonicalized and containment-checked before opening, files are read as regular files only through the `core/handle` layer, and MuseLink's own data directory is refused outright; `read_file` is capped at 512 KiB per call (post-encoding size, hard cutoff while reading, offset-based continuation) and `search` is bounded by result count, output bytes, files scanned, depth, wall-clock time, and concurrency; every call is audit-logged through the existing path with the token ID as principal. The toggle persists via `DesktopState.mcp_enabled` (default off) and is exposed in Settings → Compatibility (with a confirmation before enabling); the token create/edit dialog gains an `mcp` permission switch that mutually excludes the classic permissions, and the token list shows the effective MCP read-only state. UI copy is localized in Chinese, English, Japanese, and Korean.
+
 ## [v0.6.3] - 2026-12-10
 
 ### Added

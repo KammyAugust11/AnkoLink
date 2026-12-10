@@ -209,6 +209,10 @@ async fn set_legacy_api_enabled(
     state.set_legacy_api_enabled(enabled).await
 }
 #[tauri::command]
+async fn set_mcp_enabled(enabled: bool, state: tauri::State<'_, Services>) -> Result<(), String> {
+    state.set_mcp_enabled(enabled).await
+}
+#[tauri::command]
 fn resolve_exec_approval(
     id: String,
     decision: core::exec_runtime::ApprovalDecision,
@@ -2179,6 +2183,7 @@ pub fn run() {
             revoke_all_agent_tokens,
             set_exec_enabled,
             set_legacy_api_enabled,
+            set_mcp_enabled,
             resolve_exec_approval,
             resolve_connection_switch,
             revoke_exec_sessions,

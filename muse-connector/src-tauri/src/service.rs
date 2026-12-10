@@ -78,6 +78,7 @@ pub struct Snapshot {
     pub sandbox_backend: crate::core::sandbox::SandboxBackend,
     pub legacy_api_enabled: bool,
     pub legacy_api_can_enable: bool,
+    pub mcp_enabled: bool,
     pub pending_approvals: Vec<ApprovalView>,
     pub pending_connection_switch: Option<ConnectionSwitchView>,
     pub exec_sessions: Vec<SessionGrantView>,
@@ -261,6 +262,7 @@ impl ServiceController {
         );
         api.attach_access(access.clone());
         api.set_legacy_api_enabled(desktop.legacy_api_enabled);
+        api.set_mcp_enabled(desktop.mcp_enabled);
         let exec_supported = crate::core::sandbox::platform_exec_supported();
         desktop.exec_enabled &= exec_supported;
         desktop.remote_approval_enabled &= exec_supported;
@@ -445,6 +447,7 @@ impl ServiceController {
             sandbox_backend: crate::core::sandbox::detect_sandbox_backend(),
             legacy_api_enabled,
             legacy_api_can_enable,
+            mcp_enabled: self.api.mcp_enabled(),
             pending_approvals: self.exec.pending_approvals(),
             pending_connection_switch: self.connection_switch.pending_view(),
             exec_sessions: self.exec.active_sessions(),
@@ -2487,6 +2490,44 @@ impl ServiceController {
                 status.public_verified = None;
             });
         }
+        Ok(())
+    }
+
+    /// MCP 只读端点总开关：无旧版 /api 的令牌/授权前置条件，只持久化偏好并同步到 API 层。
+    pub async fn set_mcp_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _access_update = self.access_update.lock().await;
+        let _runtime = self.runtime.lock().await;
+        self.update_desktop(|state| {
+            state.mcp_enabled = enabled;
+            Ok(true)
+        })?;
+        self.api.set_mcp_enabled(enabled);
+        self.logs.runtime_entry(
+            "info",
+            &msg(
+                if enabled {
+                    "MCP 只读端点已开启（仍需令牌持有 mcp 范围）"
+                } else {
+                    "MCP 只读端点已关闭"
+                },
+                if enabled {
+                    "The MCP read-only endpoint is on (tokens still need the mcp scope)"
+                } else {
+                    "The MCP read-only endpoint is off"
+                },
+                if enabled {
+                    "MCP 読み取り専用エンドポイントを有効にしました（トークンに mcp スコープは引き続き必要です）"
+                } else {
+                    "MCP 読み取り専用エンドポイントを無効にしました"
+                },
+                if enabled {
+                    "MCP 읽기 전용 엔드포인트가 켜졌습니다(토큰에 mcp 범위는 여전히 필요합니다)"
+                } else {
+                    "MCP 읽기 전용 엔드포인트가 꺼졌습니다"
+                },
+            ),
+        );
+        self.status.send_modify(|_| {});
         Ok(())
     }
 
@@ -5743,6 +5784,7 @@ mod tests {
                     read: true,
                     write: true,
                     exec: false,
+                    mcp: false,
                 },
                 roots: None,
             })
@@ -5938,6 +5980,7 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    mcp: false,
                 },
                 roots: None,
             })
@@ -6321,6 +6364,7 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    mcp: false,
                 },
                 roots: None,
             })
@@ -6771,6 +6815,7 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    mcp: false,
                 },
                 roots: None,
             })
@@ -6784,6 +6829,7 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    mcp: false,
                 },
                 roots: None,
             })
@@ -7982,6 +8028,7 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    mcp: false,
                 },
                 roots: None,
             })
@@ -8135,6 +8182,7 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    mcp: false,
                 },
                 roots: None,
             })

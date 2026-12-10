@@ -214,6 +214,7 @@ struct Inner {
     file_commits: RwLock<()>,
     token_update: RwLock<()>,
     legacy_enabled: AtomicBool,
+    mcp_enabled: AtomicBool,
     audit: Audit,
     options: ApiOptions,
     rate: Mutex<HashMap<String, (Instant, u64)>>,
@@ -252,6 +253,7 @@ impl ApiState {
                     file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
+                    mcp_enabled: AtomicBool::new(false),
                     audit,
                     options: ApiOptions::default(),
                     rate: Mutex::new(HashMap::new()),
@@ -290,6 +292,7 @@ impl ApiState {
                     file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
+                    mcp_enabled: AtomicBool::new(false),
                     audit,
                     options,
                     rate: Mutex::new(HashMap::new()),
@@ -322,6 +325,19 @@ impl ApiState {
     }
     pub fn set_legacy_api_enabled(&self, enabled: bool) {
         self.inner.legacy_enabled.store(enabled, Ordering::Relaxed);
+    }
+    /// MCP 只读端点总开关（默认关闭；关闭时 `/agent/v1/mcp` 按不存在处理）。
+    pub fn mcp_enabled(&self) -> bool {
+        self.inner.mcp_enabled.load(Ordering::Relaxed)
+    }
+    pub fn set_mcp_enabled(&self, enabled: bool) {
+        self.inner.mcp_enabled.store(enabled, Ordering::Relaxed);
+    }
+    pub(crate) fn file_jobs(&self) -> Arc<Semaphore> {
+        self.inner.file_jobs.clone()
+    }
+    pub(crate) fn control_jobs(&self) -> Arc<Semaphore> {
+        self.inner.control_jobs.clone()
     }
     pub fn read_only(&self) -> bool {
         self.inner.config.read().unwrap().read_only
@@ -432,7 +448,7 @@ impl ApiState {
         self.inner
             .access
             .get()
-            .and_then(|access| access.authenticate_agent_readonly(header))
+            .and_then(|access| access.authenticate_agent_attribution(header))
     }
     fn check_health_probe(&self, header: Option<&str>) -> bool {
         self.agent
@@ -449,7 +465,7 @@ impl ApiState {
             None => config,
         }
     }
-    fn access_guard(&self) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+    pub(crate) fn access_guard(&self) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
         self.inner
             .access
             .get()
@@ -541,7 +557,7 @@ impl ApiState {
         *self.inner.token.write().unwrap() = new_token;
         Ok(true)
     }
-    fn options(&self) -> &ApiOptions {
+    pub(crate) fn options(&self) -> &ApiOptions {
         &self.inner.options
     }
 
@@ -583,7 +599,93 @@ fn gate(state: &ApiState, parts: &axum::http::request::Parts) -> Gate {
     }
 }
 
-fn auth_header(parts: &axum::http::request::Parts) -> Option<&str> {
+/// MCP 总开关关闭时的响应：与 `gate` 对旧版 /api 的 NotFound 语义一致 ——
+/// 未鉴权请求先过限流，端点存在性不因持有凭证而泄露。
+pub(crate) async fn mcp_disabled_response(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+) -> Response {
+    // 关闭态回空 body 404（限流时 429 同样空 body）：与开启态未知方法的
+    // 404（带 -32601 错误体）可区分，且不泄露端点存在性与令牌有效性。
+    let code = if allow_unauth(state, &client_of(parts)) {
+        404
+    } else {
+        429
+    };
+    state.hit(false);
+    let state = state.clone();
+    let parts = parts.clone();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        respond_empty(&state, &parts, code, false)
+    })
+    .await
+}
+
+/// MCP 端点专用前置：只接受唯一范围为 mcp 的令牌（见 AccessRuntime::authenticate_mcp_token），
+/// 未鉴权请求同样先过限流；请求体按 MCP 专用上限读取，JSON 解析失败回 JSON-RPC -32700。
+pub(crate) async fn mcp_gate(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    body: Body,
+    limit: usize,
+) -> Result<(AgentPrincipal, Value), Response> {
+    let principal = state
+        .inner
+        .access
+        .get()
+        .and_then(|access| access.authenticate_mcp_token(auth_header(parts)));
+    let Some(principal) = principal else {
+        state.hit(false);
+        if !allow_unauth(state, &client_of(parts)) {
+            return Err(post_failure(state, parts, 429, "rate limit exceeded", false).await);
+        }
+        return Err(post_failure(state, parts, 401, "unauthorized", false).await);
+    };
+    state.hit(true);
+    // Content-Type 若给出则必须是 JSON（缺失时放行，与经典表面的宽容度一致）。
+    if let Some(content_type) = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        && !content_type
+            .to_ascii_lowercase()
+            .contains("application/json")
+    {
+        return Err(post_failure(state, parts, 415, "unsupported media type", true).await);
+    }
+    let bytes = match to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(post_failure(state, parts, 413, "payload too large", true).await);
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok((principal, value)),
+        Err(_) => Err(blocking_response(state.inner.control_jobs.clone(), {
+            let state = state.clone();
+            let parts = parts.clone();
+            move || {
+                respond(
+                    &state,
+                    &parts,
+                    400,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {"code": -32700, "message": "parse error"},
+                    }),
+                    true,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        })
+        .await),
+    }
+}
+
+pub(crate) fn auth_header(parts: &axum::http::request::Parts) -> Option<&str> {
     parts
         .headers
         .get(header::AUTHORIZATION)
@@ -666,7 +768,7 @@ fn percent_decode(s: &str) -> String {
 
 // ---------- 响应与审计 ----------
 
-async fn blocking_response(
+pub(crate) async fn blocking_response(
     slots: Arc<Semaphore>,
     job: impl FnOnce() -> Response + Send + 'static,
 ) -> Response {
@@ -682,7 +784,7 @@ async fn blocking_response(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn respond(
+pub(crate) fn respond(
     state: &ApiState,
     parts: &axum::http::request::Parts,
     code: u16,
@@ -693,6 +795,20 @@ fn respond(
     bytes: Option<u64>,
 ) -> Response {
     respond_with_search(state, parts, code, body, authed, root, path, bytes, None)
+}
+
+/// 空 body 响应（MCP 关闭时的 404、通知受理的 202）：审计与统计照常记录，
+/// 只是不携带任何响应体——关闭态 404 因此与开启态未知方法的 404 可区分。
+pub(crate) fn respond_empty(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    code: u16,
+    authed: bool,
+) -> Response {
+    record_response(state, parts, code, authed, None, None, None, None, None);
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+    resp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -719,6 +835,7 @@ fn record_response(
             | "/agent/v1/write"
             | "/agent/v1/mkdir"
             | "/agent/v1/search"
+            | "/agent/v1/mcp"
             | "/agent/v1/locations/desktop"
     ) || (state.legacy_api_enabled()
         && matches!(
@@ -848,6 +965,12 @@ pub fn router(state: ApiState) -> Router {
         .route("/roots", get(agent_roots))
         .route("/locations/desktop", get(agent_desktop))
         .route("/search", post(agent_search))
+        .route(
+            "/mcp",
+            post(super::mcp::endpoint)
+                .get(super::mcp::unsupported_method)
+                .delete(super::mcp::unsupported_method),
+        )
         .route("/list", get(list))
         .route("/read", get(read))
         .route("/write", post(write_ep))
@@ -5144,6 +5267,7 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        mcp: false,
                     },
                     roots: Some(["work".into()].into()),
                 },
@@ -5581,6 +5705,7 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        mcp: false,
                     },
                     roots: None,
                 },

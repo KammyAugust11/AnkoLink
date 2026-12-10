@@ -95,6 +95,7 @@ function defaultScopesFromPolicy(snapshot: Snapshot): AgentTokenScopes {
     read: !!policy && policy.read !== "off",
     write: !!policy && policy.write !== "off",
     exec: !!snapshot.exec_supported && !!snapshot.desktop.exec_enabled,
+    mcp: false,
   };
 }
 
@@ -270,7 +271,7 @@ export default function AgentConnection({
 
   const instructionsForToken = (token: AgentTokenView, overrideOrigin?: string | null) => {
     const effectiveOrigin = overrideOrigin !== undefined ? overrideOrigin : origin;
-    if (!effectiveOrigin || !deviceName.canCopy || !token.enabled || !token.has_effective_grant) return null;
+    if (!effectiveOrigin || !deviceName.canCopy || !token.enabled || !token.has_effective_grant || token.scopes.mcp) return null;
     const trial = agentTrial(t, policy, null, token);
     return connectorBrief(
       language,
@@ -286,6 +287,7 @@ export default function AgentConnection({
 
   const disabledInstructionsReason = (token: AgentTokenView, overrideOrigin?: string | null): string | null => {
     const effectiveOrigin = overrideOrigin !== undefined ? overrideOrigin : origin;
+    if (token.scopes.mcp) return t("MCP 令牌请在 MCP 客户端中配置端点与令牌，不使用 Muse 接入说明");
     if (!token.enabled) return t("该令牌已停用，启用后可复制接入说明");
     if (!token.has_effective_grant) return t("当前令牌没有可用权限，请检查文件权限或编辑此令牌");
     if (!effectiveOrigin) return t("请先在右上角开启连接");
@@ -381,6 +383,7 @@ export default function AgentConnection({
     read: !!policy && policy.read !== "off",
     write: !!policy && policy.write !== "off",
     exec: execSupported && execEnabled,
+    mcp: !!policy && (policy.read !== "off" || policy.search !== "off"),
   };
 
   const openCreateDialog = () => {
@@ -388,7 +391,7 @@ export default function AgentConnection({
     const defaults = defaultScopesFromPolicy(snapshot);
     const ensured = defaults.search || defaults.read || defaults.write || defaults.exec
       ? defaults
-      : { search: true, read: true, write: false, exec: false };
+      : { search: true, read: true, write: false, exec: false, mcp: false };
     setEditor({
       mode: "create",
       token: null,
@@ -477,17 +480,20 @@ export default function AgentConnection({
 
   const submitEditor = async () => {
     if (!editor || busy) return;
+    const mcpOnly = globalAllows.mcp && editor.scopes.mcp;
     const effectiveSubmittedScopes: AgentTokenScopes = {
-      search: globalAllows.search ? editor.scopes.search : false,
-      read: globalAllows.read ? editor.scopes.read : false,
-      write: globalAllows.write ? editor.scopes.write : false,
-      exec: globalAllows.exec ? editor.scopes.exec : false,
+      search: !mcpOnly && globalAllows.search ? editor.scopes.search : false,
+      read: !mcpOnly && globalAllows.read ? editor.scopes.read : false,
+      write: !mcpOnly && globalAllows.write ? editor.scopes.write : false,
+      exec: !mcpOnly && globalAllows.exec ? editor.scopes.exec : false,
+      mcp: mcpOnly,
     };
     if (
       !effectiveSubmittedScopes.search &&
       !effectiveSubmittedScopes.read &&
       !effectiveSubmittedScopes.write &&
-      !effectiveSubmittedScopes.exec
+      !effectiveSubmittedScopes.exec &&
+      !effectiveSubmittedScopes.mcp
     ) {
       setEditorError(t("请至少勾选一项令牌权限"));
       return;
@@ -756,6 +762,7 @@ export default function AgentConnection({
                   if (token.effective_read) caps.push(t("读取"));
                   if (token.effective_write) caps.push(t("写入"));
                   if (token.effective_exec) caps.push(t("命令"));
+                  if (token.effective_mcp) caps.push(t("MCP 只读"));
 
                   const copyInstrButton = (
                     <Button
@@ -979,23 +986,25 @@ export default function AgentConnection({
                     ["write", t("写入与建目录"), globalAllows.write],
                     ...(execSupported ? [["exec", t("执行本机命令"), globalAllows.exec] as const] : []),
                   ] as const).map(([key, label, globalOn]) => {
+                    const mcpLocked = editor.scopes.mcp;
+                    const rowEnabled = globalOn && !mcpLocked;
                     const rowContent = (
                       <label
                         key={key}
                         className={cn(
                           "flex items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-sm",
-                          globalOn ? "cursor-pointer" : "cursor-not-allowed",
+                          rowEnabled ? "cursor-pointer" : "cursor-not-allowed",
                         )}
                       >
-                        <span className={cn("truncate", globalOn ? "text-foreground" : "text-muted-foreground/70")}>
+                        <span className={cn("truncate", rowEnabled ? "text-foreground" : "text-muted-foreground/70")}>
                           {label}
                         </span>
                         <Switch
-                          checked={globalOn ? editor.scopes[key] : false}
-                          disabled={!globalOn}
+                          checked={globalOn && !mcpLocked ? editor.scopes[key] : false}
+                          disabled={!rowEnabled}
                           onCheckedChange={(checked) => {
-                            if (!globalOn) return;
-                            setEditor(prev => prev ? { ...prev, scopes: { ...prev.scopes, [key]: checked } } : null);
+                            if (!rowEnabled) return;
+                            setEditor(prev => prev ? { ...prev, scopes: { ...prev.scopes, [key]: checked, mcp: checked ? false : prev.scopes.mcp } } : null);
                           }}
                         />
                       </label>
@@ -1009,9 +1018,53 @@ export default function AgentConnection({
                         </Tooltip>
                       );
                     }
+                    if (mcpLocked) {
+                      return (
+                        <Tooltip key={key}>
+                          <TooltipTrigger asChild>{rowContent}</TooltipTrigger>
+                          <TooltipContent>{t("MCP 令牌仅可只读访问，不能与其他权限同时开启")}</TooltipContent>
+                        </Tooltip>
+                      );
+                    }
                     return rowContent;
                   })}
                 </div>
+                {(() => {
+                  const mcpRow = (
+                    <label
+                      className={cn(
+                        "flex items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-sm",
+                        globalAllows.mcp ? "cursor-pointer" : "cursor-not-allowed",
+                      )}
+                    >
+                      <span className={cn("truncate", globalAllows.mcp ? "text-foreground" : "text-muted-foreground/70")}>
+                        {t("MCP 只读访问")}
+                      </span>
+                      <Switch
+                        checked={globalAllows.mcp ? editor.scopes.mcp : false}
+                        disabled={!globalAllows.mcp}
+                        onCheckedChange={(checked) => {
+                          if (!globalAllows.mcp) return;
+                          setEditor(prev => prev ? {
+                            ...prev,
+                            scopes: checked
+                              ? { search: false, read: false, write: false, exec: false, mcp: true }
+                              : { ...prev.scopes, mcp: false },
+                          } : null);
+                        }}
+                      />
+                    </label>
+                  );
+                  return globalAllows.mcp ? mcpRow : (
+                    <Tooltip>
+                      <TooltipTrigger asChild>{mcpRow}</TooltipTrigger>
+                      <TooltipContent>{t("需先在「文件权限」开启总开关")}</TooltipContent>
+                    </Tooltip>
+                  );
+                })()}
+                <p className="text-caption text-muted-foreground">
+                  {t("MCP 令牌仅可只读访问，不能与其他权限同时开启")}
+                </p>
               </div>
 
               <Field className="gap-2">

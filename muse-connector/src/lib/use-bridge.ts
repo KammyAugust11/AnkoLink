@@ -59,6 +59,7 @@ export interface AgentTokenScopes {
   read: boolean;
   write: boolean;
   exec: boolean;
+  mcp: boolean;
 }
 export interface AgentTokenView {
   id: string;
@@ -76,6 +77,7 @@ export interface AgentTokenView {
   effective_read: boolean;
   effective_write: boolean;
   effective_exec: boolean;
+  effective_mcp: boolean;
   effective_roots: string[];
   has_effective_grant: boolean;
   has_pending_secret: boolean;
@@ -239,6 +241,7 @@ export interface Snapshot {
   sandbox_backend?: SandboxBackend;
   legacy_api_enabled: boolean;
   legacy_api_can_enable: boolean;
+  mcp_enabled: boolean;
   pending_approvals: ApprovalView[];
   pending_connection_switch?: ConnectionSwitchView | null;
   exec_sessions: SessionGrantView[];

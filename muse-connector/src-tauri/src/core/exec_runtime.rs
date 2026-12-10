@@ -3073,6 +3073,7 @@ mod tests {
                 write: true,
                 search: true,
                 exec: true,
+                mcp: false,
             },
         };
         let shell_mode = if cfg!(windows) {

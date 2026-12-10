@@ -32,6 +32,10 @@ pub struct AgentTokenScopes {
     pub read: bool,
     pub write: bool,
     pub exec: bool,
+    /// MCP 只读端点（`/agent/v1/mcp`）的显式授权。新能力默认关闭：
+    /// 旧令牌存储缺失该字段时按未授权加载，须逐令牌显式开启。
+    #[serde(default)]
+    pub mcp: bool,
 }
 
 impl Default for AgentTokenScopes {
@@ -41,6 +45,7 @@ impl Default for AgentTokenScopes {
             read: true,
             write: true,
             exec: true,
+            mcp: false,
         }
     }
 }
@@ -55,7 +60,7 @@ impl AgentTokenScopes {
     }
 
     pub fn any_enabled(self) -> bool {
-        self.search || self.read || self.write || self.exec
+        self.search || self.read || self.write || self.exec || self.mcp
     }
 }
 
@@ -127,6 +132,10 @@ impl AgentPrincipal {
         self.scopes.exec
     }
 
+    pub(crate) fn allows_mcp(&self) -> bool {
+        self.scopes.mcp
+    }
+
     pub(crate) fn allows_root(&self, alias: &str) -> bool {
         let Some(allowed) = self.roots.as_ref() else {
             return true;
@@ -196,6 +205,7 @@ pub struct AgentTokenView {
     pub effective_read: bool,
     pub effective_write: bool,
     pub effective_exec: bool,
+    pub effective_mcp: bool,
     pub effective_roots: Vec<String>,
     pub has_effective_grant: bool,
     pub has_pending_secret: bool,
