@@ -383,7 +383,9 @@ export default function AgentConnection({
     read: !!policy && policy.read !== "off",
     write: !!policy && policy.write !== "off",
     exec: execSupported && execEnabled,
-    mcp: !!policy && (policy.read !== "off" || policy.search !== "off"),
+    // MCP search is content search (a read): the read master switch must be on;
+    // the filename-search permission alone does not enable MCP issuance.
+    mcp: !!policy && policy.read !== "off",
   };
 
   const openCreateDialog = () => {
@@ -763,6 +765,7 @@ export default function AgentConnection({
                   if (token.effective_write) caps.push(t("写入"));
                   if (token.effective_exec) caps.push(t("命令"));
                   if (token.effective_mcp) caps.push(t("MCP 只读"));
+                  if (token.scopes.mcp && !snapshot.mcp_enabled) caps.push(t("MCP 端点未开启"));
 
                   const copyInstrButton = (
                     <Button
@@ -1030,21 +1033,22 @@ export default function AgentConnection({
                   })}
                 </div>
                 {(() => {
+                  const kindLocked = editor.mode === "edit";
                   const mcpRow = (
                     <label
                       className={cn(
                         "flex items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-sm",
-                        globalAllows.mcp ? "cursor-pointer" : "cursor-not-allowed",
+                        globalAllows.mcp && !kindLocked ? "cursor-pointer" : "cursor-not-allowed",
                       )}
                     >
                       <span className={cn("truncate", globalAllows.mcp ? "text-foreground" : "text-muted-foreground/70")}>
                         {t("MCP 只读访问")}
                       </span>
                       <Switch
-                        checked={globalAllows.mcp ? editor.scopes.mcp : false}
-                        disabled={!globalAllows.mcp}
+                        checked={editor.scopes.mcp && (globalAllows.mcp || kindLocked)}
+                        disabled={!globalAllows.mcp || kindLocked}
                         onCheckedChange={(checked) => {
-                          if (!globalAllows.mcp) return;
+                          if (!globalAllows.mcp || kindLocked) return;
                           setEditor(prev => prev ? {
                             ...prev,
                             scopes: checked
@@ -1055,15 +1059,25 @@ export default function AgentConnection({
                       />
                     </label>
                   );
+                  if (kindLocked) {
+                    return (
+                      <Tooltip>
+                        <TooltipTrigger asChild>{mcpRow}</TooltipTrigger>
+                        <TooltipContent>{t("令牌类型在创建时固定，编辑时不能切换")}</TooltipContent>
+                      </Tooltip>
+                    );
+                  }
                   return globalAllows.mcp ? mcpRow : (
                     <Tooltip>
                       <TooltipTrigger asChild>{mcpRow}</TooltipTrigger>
-                      <TooltipContent>{t("需先在「文件权限」开启总开关")}</TooltipContent>
+                      <TooltipContent>{t("MCP 只读访问需先在「文件权限」开启读取总开关")}</TooltipContent>
                     </Tooltip>
                   );
                 })()}
                 <p className="text-caption text-muted-foreground">
-                  {t("MCP 令牌仅可只读访问，不能与其他权限同时开启")}
+                  {editor.mode === "edit"
+                    ? t("令牌类型在创建时固定，编辑时不能切换")
+                    : t("MCP 令牌仅可只读访问，不能与其他权限同时开启")}
                 </p>
               </div>
 

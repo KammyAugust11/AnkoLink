@@ -34,6 +34,13 @@ pub(crate) fn open_directory(path: &std::path::Path) -> Result<std::fs::File, Er
     Ok(file)
 }
 
+/// Identity of an already-open file (Unix dev+inode, Windows volume+file
+/// index), for comparing objects regardless of the path used to reach them
+/// (e.g. hard links). Same representation as `DirectoryId`.
+pub(crate) fn file_identity(file: &std::fs::File) -> Option<DirectoryId> {
+    identify(file).ok()
+}
+
 fn identify(file: &std::fs::File) -> Result<DirectoryId, Error> {
     #[cfg(unix)]
     let (volume, object) = {

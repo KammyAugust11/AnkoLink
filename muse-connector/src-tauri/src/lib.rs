@@ -213,6 +213,13 @@ async fn set_mcp_enabled(enabled: bool, state: tauri::State<'_, Services>) -> Re
     state.set_mcp_enabled(enabled).await
 }
 #[tauri::command]
+async fn set_mcp_allowed_hosts(
+    hosts: Vec<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.set_mcp_allowed_hosts(hosts).await
+}
+#[tauri::command]
 fn resolve_exec_approval(
     id: String,
     decision: core::exec_runtime::ApprovalDecision,
@@ -2184,6 +2191,7 @@ pub fn run() {
             set_exec_enabled,
             set_legacy_api_enabled,
             set_mcp_enabled,
+            set_mcp_allowed_hosts,
             resolve_exec_approval,
             resolve_connection_switch,
             revoke_exec_sessions,

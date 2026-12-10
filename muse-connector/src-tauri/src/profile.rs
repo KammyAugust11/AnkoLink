@@ -437,6 +437,9 @@ pub struct DesktopState {
     /// MCP 只读端点（`/agent/v1/mcp`）总开关，默认关闭；旧状态文件缺失时按关加载。
     #[serde(default)]
     pub mcp_enabled: bool,
+    /// MCP Host 許可リストへの追加分（ループバックは常に許可）。既定は空。
+    #[serde(default)]
+    pub mcp_allowed_hosts: Vec<String>,
     pub permission_mode: String,
     pub capabilities: Vec<String>,
     pub agent_token_ref: Option<String>,
@@ -459,6 +462,7 @@ impl Default for DesktopState {
             remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode::default(),
             legacy_api_enabled: false,
             mcp_enabled: false,
+            mcp_allowed_hosts: Vec::new(),
             permission_mode: "request_approval".into(),
             capabilities: vec![],
             agent_token_ref: None,

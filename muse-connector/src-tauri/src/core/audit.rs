@@ -141,6 +141,12 @@ pub struct AuditEntry {
     pub search_backend: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_ms: Option<u64>,
+    /// MCP 端点专用：JSON-RPC 方法名（取自请求体，非请求头）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_method: Option<String>,
+    /// MCP 端点专用：tools/call 的工具名（取自请求体）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,6 +270,8 @@ impl Audit {
         clamp(&mut owned.actor, MAX_AUDIT_SHORT_FIELD_CHARS);
         clamp(&mut owned.token_id, MAX_AUDIT_SHORT_FIELD_CHARS);
         clamp(&mut owned.error, MAX_AUDIT_SHORT_FIELD_CHARS);
+        clamp(&mut owned.mcp_method, MAX_AUDIT_SHORT_FIELD_CHARS);
+        clamp(&mut owned.mcp_tool, MAX_AUDIT_SHORT_FIELD_CHARS);
         if let std::borrow::Cow::Owned(clamped) =
             clamp_field(&owned.client, MAX_AUDIT_SHORT_FIELD_CHARS)
         {
@@ -1278,6 +1286,8 @@ mod tests {
             bytes: None,
             search_backend: None,
             search_ms: None,
+            mcp_method: None,
+            mcp_tool: None,
             token_id: None,
             token_name: None,
             actor: None,

@@ -242,6 +242,7 @@ export interface Snapshot {
   legacy_api_enabled: boolean;
   legacy_api_can_enable: boolean;
   mcp_enabled: boolean;
+  mcp_allowed_hosts?: string[];
   pending_approvals: ApprovalView[];
   pending_connection_switch?: ConnectionSwitchView | null;
   exec_sessions: SessionGrantView[];

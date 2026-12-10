@@ -21,12 +21,19 @@
 //!   的每个条目都在打开前经 `resolve_mcp_file_for` 重新规范化并做包含校验，
 //!   文件访问经 `core/handle` 句柄层（fd 相对遍历、拒绝符号链接组件与
 //!   非普通文件）；MuseLink 自身数据目录（配置/令牌/审计所在目录）整体拒绝。
-//! - 审计只取请求体的值（根、路径），不取请求头；每次调用都经 `respond`
-//!   落审计（字段截断由审计层统一处理，条目为单行 JSON，换行天然转义）。
+//! - 审计只取请求体的值（方法、工具、根、路径），不取请求头；每次调用恰好
+//!   一条审计记录，工具级失败（HTTP 200 + `isError`）以 error 字段记为失败
+//!   （字段截断由审计层统一处理，条目为单行 JSON，换行天然转义）。
+//! - `search` 是内容搜索＝読み取り：Search（ファイル名検索）権限では足りず、
+//!   Read 権限の根でのみ解決する。走査中はアクセスの読み取りロックを保持せず、
+//!   権限・令牌変更（generation フラグ）で結果を破棄する。
+//! - ツールのパス拒否は HTTP エラーではなく `isError: true` のツール結果で返す
+//!   （非 JSON-RPC の 400/403 を旧プロトコルと誤認するクライアント対策）。
 
 use std::io::{Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
@@ -36,7 +43,7 @@ use serde_json::{Value, json};
 
 use super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, ERR_REPARSE, Operation};
 use super::agent_tokens::AgentPrincipal;
-use super::api::{self, ApiState};
+use super::api::{self, ApiState, McpAuditInfo};
 use super::handle;
 use super::path_guard;
 
@@ -44,7 +51,8 @@ use super::path_guard;
 const PROTOCOL_VERSION: &str = "2026-07-28";
 /// MCP 专用请求体上限（参数只有根名、相对路径与短查询，64 KiB 足够宽松）。
 const MAX_MCP_REQUEST_BYTES: usize = 64 * 1024;
-/// read_file 单次返回上限：按内容 JSON 编码后的字节数钳制（见 clamp_json_text）。
+/// read_file 单次返回上限：按最终 HTTP 响应中内容部分的エンコード後バイト数で钳制
+/// （内側 JSON 文字列が外側で再エスケープされる二重エンコード込み。封筒分は別）。
 const MAX_MCP_READ_BYTES: u64 = 512 * 1024;
 /// 二进制嗅探窗口：窗口内出现 NUL 即按二进制拒绝/跳过。
 const BINARY_SNIFF_BYTES: usize = 8192;
@@ -63,6 +71,8 @@ const SEARCH_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const SEARCH_TIME_BUDGET: Duration = Duration::from_secs(10);
 /// 搜索并发上限（端点级，独立于 file_jobs 信号量）。
 const SEARCH_MAX_CONCURRENT: usize = 2;
+/// 1ディレクトリで収集するエントリ上限（巨大ディレクトリでのメモリ膨張防止）。
+const SEARCH_MAX_ENTRIES_PER_DIR: usize = 4096;
 
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
@@ -72,11 +82,36 @@ const ERR_UNSUPPORTED_VERSION: i64 = -32022;
 
 // ---------- 端点入口 ----------
 
-pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Response {
-    let (parts, body) = req.into_parts();
-    // 总开关关闭时在任何鉴权之前回 404，不泄露功能存在性与令牌有效性。
+/// `/agent/v1/mcp` 全メソッドの入口。OFF 時は未知パスと区別できない応答
+/// （既存 API の not_found と同一ステータス・本文・ヘッダ、Allow 無し）に
+/// 揃える。判定は認証より前で、MCP 令牌は未知パスでも受理されないため
+/// 令牌の有効性は漏れない。
+pub(crate) async fn entry(State(s): State<ApiState>, req: Request) -> Response {
     if !s.mcp_enabled() {
-        return api::mcp_disabled_response(&s, &parts).await;
+        return api::not_found(State(s), req).await;
+    }
+    match *req.method() {
+        axum::http::Method::POST => endpoint(State(s), req).await,
+        axum::http::Method::GET | axum::http::Method::DELETE => {
+            unsupported_method(State(s), req).await
+        }
+        _ => {
+            // ON 時の他メソッドは従来どおり未知パス応答＋Allow。
+            let mut response = api::not_found(State(s), req).await;
+            response.headers_mut().insert(
+                header::ALLOW,
+                header::HeaderValue::from_static("POST,GET,DELETE"),
+            );
+            response
+        }
+    }
+}
+
+async fn endpoint(State(s): State<ApiState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    // Host 許可リスト（DNS rebinding 対策）：認証より前に判定する。
+    if let Some(response) = reject_bad_host(&s, &parts).await {
+        return response;
     }
     if let Some(response) = reject_bad_origin(&s, &parts).await {
         return response;
@@ -96,6 +131,8 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
             ERR_INVALID_REQUEST,
             "batch and non-object requests are not supported",
             None,
+            None,
+            None,
         )
         .await;
     }
@@ -108,6 +145,8 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
             ERR_INVALID_REQUEST,
             "invalid request",
             None,
+            None,
+            None,
         )
         .await;
     }
@@ -119,6 +158,8 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
             &Value::Null,
             ERR_INVALID_REQUEST,
             "invalid request",
+            None,
+            None,
             None,
         )
         .await;
@@ -137,6 +178,8 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
                 ERR_HEADER_MISMATCH,
                 "MCP-Protocol-Version header is required exactly once",
                 None,
+                Some(method),
+                None,
             )
             .await;
         }
@@ -151,14 +194,37 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
             ERR_HEADER_MISMATCH,
             "Mcp-Method header is missing, duplicated, or does not match the request body",
             None,
+            Some(method),
+            None,
+        )
+        .await;
+    }
+
+    // 非対応バージョンは _meta 検証より先に -32022（旧クライアントの
+    // initialize に _meta が無くても、版の不一致として正しく伝える）。
+    if header_version != PROTOCOL_VERSION {
+        return respond_rpc_error(
+            &s,
+            &parts,
+            400,
+            &request["id"],
+            ERR_UNSUPPORTED_VERSION,
+            "unsupported protocol version",
+            Some(json!({
+                "supported": [PROTOCOL_VERSION],
+                "requested": header_version,
+            })),
+            Some(method),
+            None,
         )
         .await;
     }
 
     // 通知（无 id）：受理回 202 空 body，不回 JSON-RPC 响应体。
     if request.get("id").is_none() {
+        let audit_method = method.to_string();
         return api::blocking_response(s.control_jobs(), move || {
-            api::respond_empty(&s, &parts, 202, true)
+            api::respond_empty_mcp(&s, &parts, 202, true, Some(audit_method))
         })
         .await;
     }
@@ -182,6 +248,8 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
             ERR_INVALID_PARAMS,
             "missing io.modelcontextprotocol/protocolVersion in _meta",
             None,
+            Some(method),
+            None,
         )
         .await;
     };
@@ -193,6 +261,8 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
             &id,
             ERR_HEADER_MISMATCH,
             "MCP-Protocol-Version header does not match _meta",
+            None,
+            Some(method),
             None,
         )
         .await;
@@ -209,6 +279,8 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
                 "supported": [PROTOCOL_VERSION],
                 "requested": meta_version,
             })),
+            Some(method),
+            None,
         )
         .await;
     }
@@ -223,6 +295,8 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
             &id,
             ERR_INVALID_PARAMS,
             "missing io.modelcontextprotocol/clientCapabilities in _meta",
+            None,
+            Some(method),
             None,
         )
         .await;
@@ -248,6 +322,8 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
                 ERR_HEADER_MISMATCH,
                 "Mcp-Name header is missing, duplicated, or does not match the request body",
                 None,
+                Some(method),
+                body_name,
             )
             .await;
         }
@@ -262,10 +338,10 @@ pub(crate) async fn endpoint(State(s): State<ApiState>, req: Request) -> Respons
 }
 
 /// GET/DELETE：现代规范已移除服务端推送流与会话终止，端点开启时回 405。
-pub(crate) async fn unsupported_method(State(s): State<ApiState>, req: Request) -> Response {
+async fn unsupported_method(State(s): State<ApiState>, req: Request) -> Response {
     let (parts, _) = req.into_parts();
-    if !s.mcp_enabled() {
-        return api::mcp_disabled_response(&s, &parts).await;
+    if let Some(response) = reject_bad_host(&s, &parts).await {
+        return response;
     }
     api::blocking_response(s.control_jobs(), move || {
         api::respond(
@@ -310,6 +386,40 @@ fn decode_header_value(value: &str) -> Option<String> {
     }
 }
 
+/// Host が許可リスト（ループバック＋設定追加分）に無い場合 403。
+/// Origin と Host を攻撃者ドメインに揃える DNS rebinding もここで落ちる。
+async fn reject_bad_host(s: &ApiState, parts: &Parts) -> Option<Response> {
+    let host = match single_header(parts, "host") {
+        Ok(host) => host,
+        Err(()) => None,
+    };
+    if s.mcp_host_allowed(host) {
+        return None;
+    }
+    let s = s.clone();
+    let parts = parts.clone();
+    Some(
+        api::blocking_response(s.control_jobs(), move || {
+            api::respond_mcp(
+                &s,
+                &parts,
+                403,
+                json!({"error": "host_not_allowed"}),
+                false,
+                None,
+                None,
+                None,
+                &McpAuditInfo {
+                    method: None,
+                    tool: None,
+                    error: Some("host_not_allowed".to_string()),
+                },
+            )
+        })
+        .await,
+    )
+}
+
 /// Origin 与 Host 不一致回 403（与远程审批台 reject_cross_site 相同的判定面）。
 async fn reject_bad_origin(s: &ApiState, parts: &Parts) -> Option<Response> {
     // Origin 缺失放行（非浏览器客户端）；出现多次按歧义拒绝。
@@ -350,6 +460,7 @@ async fn reject_bad_origin(s: &ApiState, parts: &Parts) -> Option<Response> {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn respond_rpc_error(
     s: &ApiState,
     parts: &Parts,
@@ -358,12 +469,19 @@ async fn respond_rpc_error(
     code: i64,
     message: &str,
     data: Option<Value>,
+    audit_method: Option<&str>,
+    audit_tool: Option<&str>,
 ) -> Response {
     let s = s.clone();
     let parts = parts.clone();
     let body = rpc_error_body(id, code, message, data);
+    let info = McpAuditInfo {
+        method: audit_method.map(str::to_owned),
+        tool: audit_tool.map(str::to_owned),
+        error: Some(message.to_string()),
+    };
     api::blocking_response(s.control_jobs(), move || {
-        api::respond(&s, &parts, http_code, body, true, None, None, None)
+        api::respond_mcp(&s, &parts, http_code, body, true, None, None, None, &info)
     })
     .await
 }
@@ -379,10 +497,15 @@ fn rpc_error_body(id: &Value, code: i64, message: &str, data: Option<Value>) -> 
 // ---------- JSON-RPC 分发 ----------
 
 fn dispatch(s: &ApiState, parts: &Parts, principal: &AgentPrincipal, request: &Value) -> Response {
-    let _guard = s.access_guard();
     let id = &request["id"];
     let method = request["method"].as_str().unwrap_or_default();
     let params = request.get("params").cloned().unwrap_or(Value::Null);
+    // search 走査は最大10秒かかり得るため、アクセス読み取りロックを保持しない
+    // （保持すると令牌失効・権限変更が走査終了まで止まる）。tool_search が
+    // 起点解決だけロック下で行い、走査中は generation フラグで変更を検知する。
+    let is_search =
+        method == "tools/call" && params.get("name").and_then(Value::as_str) == Some("search");
+    let _guard = if is_search { None } else { s.access_guard() };
     match method {
         "server/discover" => rpc_result(
             s,
@@ -398,6 +521,11 @@ fn dispatch(s: &ApiState, parts: &Parts, principal: &AgentPrincipal, request: &V
             None,
             None,
             None,
+            &McpAuditInfo {
+                method: Some(method.to_string()),
+                tool: None,
+                error: None,
+            },
         ),
         "tools/list" => rpc_result(
             s,
@@ -411,10 +539,15 @@ fn dispatch(s: &ApiState, parts: &Parts, principal: &AgentPrincipal, request: &V
             None,
             None,
             None,
+            &McpAuditInfo {
+                method: Some(method.to_string()),
+                tool: None,
+                error: None,
+            },
         ),
         "tools/call" => call_tool(s, parts, principal, id, &params),
         // 现代纪元没有 initialize / ping：与一切未知方法同样回 404 + -32601。
-        _ => api::respond(
+        _ => api::respond_mcp(
             s,
             parts,
             404,
@@ -423,6 +556,11 @@ fn dispatch(s: &ApiState, parts: &Parts, principal: &AgentPrincipal, request: &V
             None,
             None,
             None,
+            &McpAuditInfo {
+                method: Some(method.to_string()),
+                tool: None,
+                error: Some("method not found".to_string()),
+            },
         ),
     }
 }
@@ -436,6 +574,7 @@ fn server_meta() -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rpc_result(
     s: &ApiState,
     parts: &Parts,
@@ -444,10 +583,11 @@ fn rpc_result(
     root: Option<&str>,
     path: Option<&str>,
     bytes: Option<u64>,
+    audit: &McpAuditInfo,
 ) -> Response {
     result["resultType"] = json!("complete");
     result["_meta"] = server_meta();
-    api::respond(
+    api::respond_mcp(
         s,
         parts,
         200,
@@ -456,9 +596,11 @@ fn rpc_result(
         root,
         path,
         bytes,
+        audit,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tool_result(
     s: &ApiState,
     parts: &Parts,
@@ -468,7 +610,14 @@ fn tool_result(
     root: Option<&str>,
     path: Option<&str>,
     bytes: Option<u64>,
+    tool: Option<&str>,
 ) -> Response {
+    // 工具级失败も HTTP 200 だが、監査には error として記録し成功と区別する。
+    let audit = McpAuditInfo {
+        method: Some("tools/call".to_string()),
+        tool: tool.map(str::to_owned),
+        error: is_error.then(|| text.clone()),
+    };
     rpc_result(
         s,
         parts,
@@ -480,6 +629,7 @@ fn tool_result(
         root,
         path,
         bytes,
+        &audit,
     )
 }
 
@@ -497,11 +647,12 @@ fn tool_definitions() -> Value {
                     "path": {"type": "string", "description": "Directory path relative to the root. Defaults to the root itself."}
                 },
                 "required": ["root"]
-            }
+            },
+            "annotations": {"readOnlyHint": true}
         },
         {
             "name": "read_file",
-            "description": "Read a chunk of a UTF-8 text file inside an authorized root. Returns at most 512 KiB (JSON-encoded) per call; pass offset to continue. Binary and non-regular files are refused. Read-only.",
+            "description": "Read a chunk of a text file inside an authorized root. Content is capped at 512 KiB after JSON encoding in the final response; returned_bytes is the number of source bytes consumed, pass offset+returned_bytes to continue losslessly. Non-UTF-8 bytes are shown as replacement characters. Binary and non-regular files are refused. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -510,7 +661,8 @@ fn tool_definitions() -> Value {
                     "offset": {"type": "integer", "description": "Byte offset to start from. Defaults to 0."}
                 },
                 "required": ["root", "path"]
-            }
+            },
+            "annotations": {"readOnlyHint": true}
         },
         {
             "name": "search",
@@ -525,7 +677,8 @@ fn tool_definitions() -> Value {
                     "limit": {"type": "integer", "description": "Maximum matches to return (1-200, default 50)."}
                 },
                 "required": ["root", "query"]
-            }
+            },
+            "annotations": {"readOnlyHint": true}
         }
     ])
 }
@@ -537,6 +690,9 @@ fn tool_definitions() -> Value {
 struct DenyList {
     homes: Vec<PathBuf>,
     files: Vec<PathBuf>,
+    /// 拒否対象ファイルの同一性（dev+inode / volume+file index）。
+    /// パス比較では防げないハードリンク経由の読み取りを塞ぐ。
+    identities: Vec<handle::DirectoryId>,
 }
 
 fn deny_list(s: &ApiState) -> DenyList {
@@ -562,7 +718,36 @@ fn deny_list(s: &ApiState) -> DenyList {
     {
         files.push(canonical);
     }
-    DenyList { homes, files }
+    // 同一性でも照合する：拒否ファイル群と、拒否ディレクトリ直下の通常ファイル。
+    let mut identity_paths: Vec<PathBuf> = files.clone();
+    for home in &homes {
+        if let Ok(entries) = std::fs::read_dir(home) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    identity_paths.push(entry.path());
+                }
+            }
+        }
+    }
+    let mut identities: Vec<handle::DirectoryId> = Vec::new();
+    for path in identity_paths {
+        if let Ok(file) = std::fs::File::open(&path)
+            && let Some(id) = handle::file_identity(&file)
+            && !identities.contains(&id)
+        {
+            identities.push(id);
+        }
+    }
+    DenyList {
+        homes,
+        files,
+        identities,
+    }
+}
+
+/// 開いたハンドルが拒否対象と同一ファイルか（ハードリンク対策）。
+fn denied_identity(deny: &DenyList, file: &std::fs::File) -> bool {
+    handle::file_identity(file).is_some_and(|id| deny.identities.contains(&id))
 }
 
 fn denied(deny: &DenyList, path: &Path) -> bool {
@@ -570,18 +755,19 @@ fn denied(deny: &DenyList, path: &Path) -> bool {
         || deny.homes.iter().any(|home| path.starts_with(home))
 }
 
-/// 工具路径解析：起始路径与遍历条目共用。授权/受保护/未知根回 403，
-/// 网络根离线回 503，其余解析错误回 400；拒绝名单命中按 403 处理。
-/// 错误响应经 respond 落审计后直接作为 HTTP 响应返回（沿用 Agent API 的错误面）。
+/// 工具路径解析：起始路径与遍历条目共用。拒否は HTTP エラーではなく
+/// ツールエラー（`isError: true`、HTTP 200 の JSON-RPC 結果）として返す：
+/// 非 JSON-RPC 形式の 400/403 本文を旧プロトコルと誤認して initialize へ
+/// フォールバックする二重対応クライアントを避けるため。監査は呼び出し側の
+/// tool_result が一括して記録する（1リクエスト1記録）。
 fn resolve_tool(
     s: &ApiState,
-    parts: &Parts,
     principal: &AgentPrincipal,
     deny: &DenyList,
     op: Operation,
     root: &str,
     rel: &str,
-) -> Result<path_guard::Resolved, Response> {
+) -> Result<path_guard::Resolved, ToolFailure> {
     let result = s
         .access()
         .ok_or(ERR_NOT_AUTHORIZED)
@@ -589,53 +775,17 @@ fn resolve_tool(
     let resolved = match result {
         Ok(resolved) => resolved,
         Err(ERR_NOT_AUTHORIZED | ERR_PROTECTED | ERR_REPARSE | path_guard::ERR_UNKNOWN_ROOT) => {
-            return Err(api::respond(
-                s,
-                parts,
-                403,
-                json!({"error": "file access denied"}),
-                true,
-                Some(root),
-                Some(rel),
-                None,
-            ));
+            return Err(ToolFailure::Tool("file access denied".to_string()));
         }
         Err(path_guard::ERR_ROOT_UNAVAILABLE) => {
-            return Err(api::respond(
-                s,
-                parts,
-                503,
-                json!({"error": path_guard::ERR_ROOT_UNAVAILABLE}),
-                true,
-                Some(root),
-                Some(rel),
-                None,
+            return Err(ToolFailure::Tool(
+                path_guard::ERR_ROOT_UNAVAILABLE.to_string(),
             ));
         }
-        Err(error) => {
-            return Err(api::respond(
-                s,
-                parts,
-                400,
-                json!({"error": error}),
-                true,
-                Some(root),
-                Some(rel),
-                None,
-            ));
-        }
+        Err(error) => return Err(ToolFailure::Tool(error.to_string())),
     };
     if denied(deny, &resolved.path) {
-        return Err(api::respond(
-            s,
-            parts,
-            403,
-            json!({"error": "file access denied"}),
-            true,
-            Some(root),
-            Some(rel),
-            None,
-        ));
+        return Err(ToolFailure::Tool("file access denied".to_string()));
     }
     Ok(resolved)
 }
@@ -670,10 +820,10 @@ fn join_rel(rel: &str, name: &str) -> String {
 
 // ---------- tools/call ----------
 
-/// 工具失败分两种：授权/路径解析失败沿用 Agent API 的 HTTP 错误响应
-/// （已在 resolve_tool 内写审计），其余执行期失败回工具级错误。
+/// 工具失败はすべてツール級エラー（HTTP 200 + `isError: true`）で返す。
+/// 輸送層の失敗（認証・Origin・ヘッダ不一致・未知メソッド）だけが HTTP
+/// エラーになる。
 enum ToolFailure {
-    Http(Response),
     Tool(String),
 }
 
@@ -685,7 +835,7 @@ fn call_tool(
     params: &Value,
 ) -> Response {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return api::respond(
+        return api::respond_mcp(
             s,
             parts,
             400,
@@ -694,6 +844,11 @@ fn call_tool(
             None,
             None,
             None,
+            &McpAuditInfo {
+                method: Some("tools/call".to_string()),
+                tool: None,
+                error: Some("invalid params".to_string()),
+            },
         );
     };
     let args = params
@@ -701,7 +856,7 @@ fn call_tool(
         .cloned()
         .unwrap_or_else(|| json!({}));
     if !args.is_object() {
-        return api::respond(
+        return api::respond_mcp(
             s,
             parts,
             400,
@@ -710,15 +865,20 @@ fn call_tool(
             None,
             None,
             None,
+            &McpAuditInfo {
+                method: Some("tools/call".to_string()),
+                tool: Some(name.to_string()),
+                error: Some("invalid params".to_string()),
+            },
         );
     }
     let root_arg = args.get("root").and_then(Value::as_str);
     let path_arg = args.get("path").and_then(Value::as_str);
     let deny = deny_list(s);
     let outcome = match name {
-        "list_dir" => tool_list_dir(s, parts, principal, &deny, &args),
-        "read_file" => tool_read_file(s, parts, principal, &deny, &args),
-        "search" => tool_search(s, parts, principal, &deny, &args),
+        "list_dir" => tool_list_dir(s, principal, &deny, &args),
+        "read_file" => tool_read_file(s, principal, &deny, &args),
+        "search" => tool_search(s, principal, &deny, &args),
         _ => {
             return tool_result(
                 s,
@@ -729,15 +889,33 @@ fn call_tool(
                 root_arg,
                 path_arg,
                 None,
+                Some(name),
             );
         }
     };
     match outcome {
-        Ok((text, bytes)) => tool_result(s, parts, id, text, false, root_arg, path_arg, bytes),
-        Err(ToolFailure::Http(response)) => response,
-        Err(ToolFailure::Tool(message)) => {
-            tool_result(s, parts, id, message, true, root_arg, path_arg, None)
-        }
+        Ok((text, bytes)) => tool_result(
+            s,
+            parts,
+            id,
+            text,
+            false,
+            root_arg,
+            path_arg,
+            bytes,
+            Some(name),
+        ),
+        Err(ToolFailure::Tool(message)) => tool_result(
+            s,
+            parts,
+            id,
+            message,
+            true,
+            root_arg,
+            path_arg,
+            None,
+            Some(name),
+        ),
     }
 }
 
@@ -768,40 +946,83 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0)
 }
 
-/// 把文本钳制到「JSON 编码后不超过 max_bytes」：逐字累加转义长度
-/// （引号/反斜杠 2 字节、\n \r \t 2 字节、其余控制字符 6 字节、普通字符按 UTF-8 长度），
-/// 返回是否发生了截断。read_file 的上限按编码后尺寸生效即靠此函数。
-fn clamp_json_text(text: &str, max_bytes: usize) -> (String, bool) {
-    let mut used = 0usize;
-    let mut out = String::new();
-    for ch in text.chars() {
-        let cost = match ch {
-            '"' | '\\' | '\n' | '\r' | '\t' => 2,
-            c if (c as u32) < 0x20 => 6,
-            c => c.len_utf8(),
-        };
-        if used + cost > max_bytes {
-            return (out, true);
-        }
-        used += cost;
-        out.push(ch);
+/// 内容1文字が最終 HTTP 本文で占めるバイト数：内容は内側 JSON 文字列に
+/// 入り、それが外側 JSON の text として再エスケープされる（二重エンコード）。
+/// `"` は内側で `\"`、外側で `\\\"` の4バイトになる。
+fn final_encoded_cost(ch: char) -> usize {
+    match ch {
+        '"' | '\\' => 4,
+        '\n' | '\r' | '\t' => 3,
+        c if (c as u32) < 0x20 => 7,
+        c => c.len_utf8(),
     }
-    (out, false)
+}
+
+/// 先頭から、最終エンコード後コストが budget 以内に収まる分だけ復号する。
+/// 戻り値は (内容, 消費した元バイト数)。非 UTF-8 バイト列は置換文字
+/// U+FFFD として表示するが、消費量は元のバイト数で数えるため
+/// offset 継続で欠落も重複も起きない。末尾で途切れた UTF-8 列は
+/// EOF でない限り消費せず次ページに残す。
+// take_char! の最終加算は戻り値に影響しない
+#[allow(unused_assignments)]
+fn decode_read_prefix(data: &[u8], at_eof: bool, budget: usize) -> (String, usize) {
+    let mut content = String::new();
+    let mut used = 0usize;
+    let mut consumed = 0usize;
+    // 1文字分を取り込む。budget 超過なら false。
+    macro_rules! take_char {
+        ($ch:expr, $source_bytes:expr) => {{
+            let cost = final_encoded_cost($ch);
+            if used + cost > budget {
+                return (content, consumed);
+            }
+            used += cost;
+            content.push($ch);
+            consumed += $source_bytes;
+        }};
+    }
+    while consumed < data.len() {
+        match std::str::from_utf8(&data[consumed..]) {
+            Ok(text) => {
+                for ch in text.chars() {
+                    take_char!(ch, ch.len_utf8());
+                }
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                let text = std::str::from_utf8(&data[consumed..consumed + valid])
+                    .expect("valid_up_to prefix is UTF-8");
+                for ch in text.chars() {
+                    take_char!(ch, ch.len_utf8());
+                }
+                match error.error_len() {
+                    Some(invalid) => take_char!('\u{FFFD}', invalid),
+                    None => {
+                        // 末尾の不完全列：EOF なら置換して全消費、そうでなければ残す。
+                        if at_eof {
+                            let rest = data.len() - consumed;
+                            take_char!('\u{FFFD}', rest);
+                        }
+                        return (content, consumed);
+                    }
+                }
+            }
+        }
+    }
+    (content, consumed)
 }
 
 // ---------- list_dir ----------
 
 fn tool_list_dir(
     s: &ApiState,
-    parts: &Parts,
     principal: &AgentPrincipal,
     deny: &DenyList,
     args: &Value,
 ) -> Result<(String, Option<u64>), ToolFailure> {
     let root = required_str(args, "root")?;
     let rel = optional_str(args, "path");
-    let resolved = resolve_tool(s, parts, principal, deny, Operation::Read, root, rel)
-        .map_err(ToolFailure::Http)?;
+    let resolved = resolve_tool(s, principal, deny, Operation::Read, root, rel)?;
 
     // 收集上限即 list_max（与 /agent/v1/list 相同的返回上限），集满后只记 truncated。
     // 每个条目在列入前都重新经 resolve_mcp_file_for 规范化+包含校验并过拒绝名单。
@@ -846,7 +1067,6 @@ fn tool_list_dir(
 
 fn tool_read_file(
     s: &ApiState,
-    parts: &Parts,
     principal: &AgentPrincipal,
     deny: &DenyList,
     args: &Value,
@@ -854,11 +1074,13 @@ fn tool_read_file(
     let root = required_str(args, "root")?;
     let rel = required_str(args, "path")?;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
-    let resolved = resolve_tool(s, parts, principal, deny, Operation::Read, root, rel)
-        .map_err(ToolFailure::Http)?;
+    let resolved = resolve_tool(s, principal, deny, Operation::Read, root, rel)?;
 
     let mut file =
         handle::read(&resolved).map_err(|e| ToolFailure::Tool(handle_error_message(&e)))?;
+    if denied_identity(deny, &file) {
+        return Err(ToolFailure::Tool("file access denied".to_string()));
+    }
     let metadata = file
         .metadata()
         .map_err(|e| ToolFailure::Tool(e.to_string()))?;
@@ -881,20 +1103,17 @@ fn tool_read_file(
         .take(MAX_MCP_READ_BYTES + 1)
         .read_to_end(&mut data)
         .map_err(|e| ToolFailure::Tool(e.to_string()))?;
-    let hit_cap = data.len() as u64 > MAX_MCP_READ_BYTES;
-    if hit_cap {
-        data.truncate(MAX_MCP_READ_BYTES as usize);
-    }
     if is_binary(&data) {
         return Err(ToolFailure::Tool(
             "binary file; read_file only returns text".to_string(),
         ));
     }
-    // 上限按编码后尺寸生效：内容 JSON 转义膨胀时按字符边界再钳制一次。
-    let text = String::from_utf8_lossy(&data).into_owned();
-    let (content, clamped) = clamp_json_text(&text, MAX_MCP_READ_BYTES as usize);
-    let returned = content.len() as u64;
-    let truncated = hit_cap || clamped || offset + returned < size;
+    // 上限は最終エンコード後サイズ（二重エスケープ込み）で効かせ、
+    // returned_bytes は消費した元バイト数（offset 継続が無損失になる）。
+    let at_eof = offset + data.len() as u64 >= size;
+    let (content, consumed) = decode_read_prefix(&data, at_eof, MAX_MCP_READ_BYTES as usize);
+    let returned = consumed as u64;
+    let truncated = offset + returned < size;
     let body = json!({
         "root": root,
         "path": rel,
@@ -948,11 +1167,19 @@ struct SearchWalk {
     files_scanned: usize,
     truncated: bool,
     deadline: Instant,
+    /// 権限・令牌変更で立つ generation フラグ（走査はロック外のため）。
+    cancel: Arc<AtomicBool>,
+    /// ハードリンクでも同一ファイルなら除外するための同一性集合。
+    deny_identities: Vec<handle::DirectoryId>,
 }
 
 impl SearchWalk {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
     fn full(&mut self) -> bool {
-        if Instant::now() >= self.deadline {
+        if self.cancelled() || Instant::now() >= self.deadline {
             self.truncated = true;
             return true;
         }
@@ -970,6 +1197,9 @@ impl SearchWalk {
         let Ok(mut file) = handle::read(target) else {
             return;
         };
+        if handle::file_identity(&file).is_some_and(|id| self.deny_identities.contains(&id)) {
+            return;
+        }
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return;
         }
@@ -1033,7 +1263,20 @@ impl SearchWalk {
         // 每个条目在打开前都重新解析（规范化+包含校验）并过拒绝名单。
         let mut files: Vec<(String, path_guard::Resolved)> = Vec::new();
         let mut subdirs: Vec<(String, path_guard::Resolved)> = Vec::new();
+        let mut overflow = false;
+        let deadline = self.deadline;
+        let cancel = self.cancel.clone();
         let listed = handle::list(dir, |entry| {
+            // 列挙コールバック内でも期限・取消・収集上限を確認し、
+            // 巨大ディレクトリで正規化を回し続けない。
+            if overflow || cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                overflow = true;
+                return;
+            }
+            if files.len() + subdirs.len() >= SEARCH_MAX_ENTRIES_PER_DIR {
+                overflow = true;
+                return;
+            }
             if entry.is_reparse {
                 return;
             }
@@ -1042,8 +1285,8 @@ impl SearchWalk {
                 return;
             }
             let child_rel = join_rel(dir_rel, &name);
-            let Some(child) =
-                resolve_entry(s, principal, deny, Operation::Search, root, &child_rel)
+            // 内容検索＝読み取り：Search 権限ではなく Read 権限の根で解決する。
+            let Some(child) = resolve_entry(s, principal, deny, Operation::Read, root, &child_rel)
             else {
                 return;
             };
@@ -1053,6 +1296,9 @@ impl SearchWalk {
                 files.push((child_rel, child));
             }
         });
+        if overflow {
+            self.truncated = true;
+        }
         if listed.is_err() {
             return;
         }
@@ -1080,7 +1326,6 @@ impl SearchWalk {
 
 fn tool_search(
     s: &ApiState,
-    parts: &Parts,
     principal: &AgentPrincipal,
     deny: &DenyList,
     args: &Value,
@@ -1105,8 +1350,18 @@ fn tool_search(
         .and_then(Value::as_u64)
         .map(|v| (v as usize).clamp(1, SEARCH_MAX_LIMIT))
         .unwrap_or(SEARCH_DEFAULT_LIMIT);
-    let resolved = resolve_tool(s, parts, principal, deny, Operation::Search, root, rel)
-        .map_err(ToolFailure::Http)?;
+    // 起点解決と generation フラグ取得だけロック下で行い、走査前に解放する。
+    // 走査中の権限・令牌変更はフラグで検知して結果を破棄する（既存 search と同方式）。
+    // 内容検索＝読み取りのため、解決は Read 権限で行う。
+    let (resolved, cancel) = {
+        let _guard = s.access_guard();
+        let cancel = s
+            .access()
+            .map(|access| access.agent_search_generation())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let resolved = resolve_tool(s, principal, deny, Operation::Read, root, rel)?;
+        (resolved, cancel)
+    };
 
     let mut walk = SearchWalk {
         needle: if case_sensitive {
@@ -1121,8 +1376,15 @@ fn tool_search(
         files_scanned: 0,
         truncated: false,
         deadline: Instant::now() + SEARCH_TIME_BUDGET,
+        cancel,
+        deny_identities: deny.identities.clone(),
     };
     walk.walk(s, principal, deny, root, &resolved, rel, 0);
+    if walk.cancelled() {
+        return Err(ToolFailure::Tool(
+            "file access changed; retry search".to_string(),
+        ));
+    }
     let body = json!({
         "root": root,
         "path": rel,
@@ -1347,6 +1609,12 @@ mod tests {
         headers: Vec<(String, String)>,
     ) -> (u16, Vec<u8>, HeaderMap) {
         let mut builder = Request::builder().method("POST").uri("/agent/v1/mcp");
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        {
+            builder = builder.header("host", "127.0.0.1");
+        }
         if let Some(token) = token {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
@@ -1410,46 +1678,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_returns_empty_404_before_any_auth() {
+    async fn disabled_is_indistinguishable_from_unknown_path() {
         let (env, tokens) = setup();
         env.state.set_mcp_enabled(false);
-        // 持有合法 MCP 令牌也回 404；无令牌同样 404 而非 401（不泄露存在性）；
-        // 关闭态 404 为空 body，与开启态未知方法的 404 可区分。
-        for token in [Some(tokens.mcp.as_str()), None] {
-            let (code, bytes, _) = send_raw(
-                &env,
-                token,
-                rpc_body(1, "server/discover", json!({}), PROTOCOL_VERSION),
-                good_headers("server/discover", None),
-            )
-            .await;
-            assert_eq!(code, 404);
-            assert!(bytes.is_empty(), "OFF-state 404 must have an empty body");
+        // OFF 時は全メソッドで未知パスと同一応答（ステータス・本文・Allow 無し）。
+        // MCP 令牌でも未知パスと同じく受理されないので有効性は漏れない。
+        async fn raw(
+            env: &Env,
+            method: &str,
+            uri: &str,
+            token: Option<&str>,
+        ) -> (u16, Vec<u8>, bool) {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "127.0.0.1");
+            if let Some(token) = token {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            let req = builder.body(Body::empty()).unwrap();
+            let resp = env.app.clone().oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let has_allow = resp.headers().contains_key("allow");
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, bytes.to_vec(), has_allow)
         }
-        // OFF + 不正 Origin 仍是 404（不是 403）：开关检查在一切之前。
-        let mut headers = good_headers("server/discover", None);
-        headers.push(("Host".to_string(), "127.0.0.1:18790".to_string()));
-        headers.push(("Origin".to_string(), "https://evil.example.com".to_string()));
-        let (code, bytes, _) = send_raw(
-            &env,
-            Some(&tokens.mcp),
-            rpc_body(1, "server/discover", json!({}), PROTOCOL_VERSION),
-            headers,
-        )
-        .await;
-        assert_eq!(code, 404);
-        assert!(bytes.is_empty());
-        // OFF + GET 也是 404 空 body（不是 405）。
-        let req = Request::builder()
-            .method("GET")
-            .uri("/agent/v1/mcp")
-            .header("authorization", format!("Bearer {}", tokens.mcp))
-            .body(Body::empty())
-            .unwrap();
-        let resp = env.app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status().as_u16(), 404);
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        assert!(bytes.is_empty());
+        for method in ["POST", "GET", "DELETE", "PUT", "PATCH", "OPTIONS"] {
+            for token in [
+                None,
+                Some(tokens.mcp.as_str()),
+                Some(tokens.classic.as_str()),
+            ] {
+                let mcp = raw(&env, method, "/agent/v1/mcp", token).await;
+                let unknown = raw(&env, method, "/agent/v1/no-such-path", token).await;
+                assert_eq!(mcp, unknown, "{method} token={token:?}");
+                assert!(!mcp.2, "{method} must not carry Allow");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1867,6 +2132,7 @@ mod tests {
             let req = Request::builder()
                 .method(method)
                 .uri("/agent/v1/mcp")
+                .header("host", "127.0.0.1")
                 .header("authorization", format!("Bearer {}", tokens.mcp))
                 .body(Body::empty())
                 .unwrap();
@@ -1986,24 +2252,28 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(resp["result"]["isError"], true);
         assert!(tool_text(&resp).contains("binary"));
-        // 逃逸出根：HTTP 400（解析层拒绝）。
-        let (code, _) = tool_call(
+        // 逃逸出根：isError ツール結果（HTTP 200 の JSON-RPC 形式）。
+        let (code, resp) = tool_call(
             &env,
             &tokens.mcp,
             "read_file",
             json!({"root": "fixture", "path": "../bridge/token"}),
         )
         .await;
-        assert_eq!(code, 400);
-        // 未知根：403。
-        let (code, _) = tool_call(
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(tool_text(&resp).contains("escapes"));
+        // 未知根：同样是 isError，不再是裸 403。
+        let (code, resp) = tool_call(
             &env,
             &tokens.mcp,
             "read_file",
             json!({"root": "nope", "path": "hello.txt"}),
         )
         .await;
-        assert_eq!(code, 403);
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(tool_text(&resp), "file access denied");
     }
 
     #[tokio::test]
@@ -2012,14 +2282,15 @@ mod tests {
         // home 根覆盖整个测试目录：令牌存储与 bridge/ 自身数据目录都在其中。
         assert!(env.dir.join("agent-tokens.json").exists());
         for path in ["agent-tokens.json", "bridge/token", "bridge/audit.log"] {
-            let (code, _) = tool_call(
+            let (code, resp) = tool_call(
                 &env,
                 &tokens.mcp,
                 "read_file",
                 json!({"root": "home", "path": path}),
             )
             .await;
-            assert_eq!(code, 403, "{path}");
+            assert_eq!(code, 200, "{path}");
+            assert_eq!(resp["result"]["isError"], true, "{path}");
         }
         // 同一根下的普通文件仍可读。
         let (code, resp) = tool_call(
@@ -2043,14 +2314,15 @@ mod tests {
             env.dir.join("root").join("bridge-link"),
         )
         .unwrap();
-        let (code, _) = tool_call(
+        let (code, resp) = tool_call(
             &env,
             &tokens.mcp,
             "read_file",
             json!({"root": "home", "path": "root/bridge-link/token"}),
         )
         .await;
-        assert_eq!(code, 403);
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], true);
     }
 
     #[tokio::test]
@@ -2106,15 +2378,16 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("linkdir")).unwrap();
 
-        // 直接读符号链接文件：规范化后落在根外，解析层 400 拒绝。
-        let (code, _) = tool_call(
+        // 直接读符号链接文件：规范化后落在根外，isError 拒绝。
+        let (code, resp) = tool_call(
             &env,
             &tokens.mcp,
             "read_file",
             json!({"root": "fixture", "path": "link.txt"}),
         )
         .await;
-        assert_eq!(code, 400);
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], true);
         // 搜索不得经文件链接或目录链接读到根外内容。
         let (code, resp) = tool_call(
             &env,
@@ -2154,6 +2427,438 @@ mod tests {
         assert!(!audit.contains("Hello world"));
     }
 
+    fn set_policy(env: &Env, search: GrantScope, read: GrantScope) {
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [
+                ("fixture".into(), env.dir.join("root")),
+                ("home".into(), env.dir.clone()),
+            ]
+            .into(),
+            search,
+            read,
+            write: GrantScope::Off,
+            ..Default::default()
+        };
+        env.access.validate(&policy).unwrap();
+        env.access.save(policy, false).unwrap();
+    }
+
+    #[tokio::test]
+    async fn search_requires_read_permission_not_search_permission() {
+        let (env, tokens) = setup();
+        // Search（ファイル名検索）のみ ON：内容検索は読み取りなので拒否され、
+        // 一致行の本文が漏れない。
+        set_policy(&env, GrantScope::Folders, GrantScope::Off);
+        let (code, resp) = tool_call(
+            &env,
+            &tokens.mcp,
+            "search",
+            json!({"root": "fixture", "query": "hello"}),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(!tool_text(&resp).contains("Hello world"));
+        // Read のみ ON（Search OFF）：search は使える。
+        set_policy(&env, GrantScope::Off, GrantScope::Folders);
+        let (code, resp) = tool_call(
+            &env,
+            &tokens.mcp,
+            "search",
+            json!({"root": "fixture", "query": "hello"}),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], false);
+        let found = tool_json(&resp);
+        assert!(!found["matches"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_distinguishes_tools_and_records_tool_failures() {
+        let (env, tokens) = setup();
+        let audit_entries = |env: &Env| -> Vec<Value> {
+            std::fs::read_to_string(&env.audit_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|entry| entry["endpoint"] == "/agent/v1/mcp")
+                .collect()
+        };
+        let before = audit_entries(&env).len();
+        let _ = rpc(&env, Some(&tokens.mcp), "tools/list", json!({})).await;
+        let _ = tool_call(
+            &env,
+            &tokens.mcp,
+            "list_dir",
+            json!({"root": "fixture", "path": ""}),
+        )
+        .await;
+        let _ = tool_call(
+            &env,
+            &tokens.mcp,
+            "search",
+            json!({"root": "fixture", "query": "hello"}),
+        )
+        .await;
+        // ツール失敗（バイナリ拒否）も1記録で、error 付きで残る。
+        let (code, resp) = tool_call(
+            &env,
+            &tokens.mcp,
+            "read_file",
+            json!({"root": "fixture", "path": "binary.bin"}),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], true);
+
+        let entries = audit_entries(&env);
+        assert_eq!(entries.len(), before + 4, "exactly one record per request");
+        let new = &entries[before..];
+        assert_eq!(new[0]["mcp_method"], "tools/list");
+        assert!(new[0].get("mcp_tool").is_none());
+        assert_eq!(new[1]["mcp_method"], "tools/call");
+        assert_eq!(new[1]["mcp_tool"], "list_dir");
+        assert_eq!(new[2]["mcp_tool"], "search");
+        assert_eq!(new[3]["mcp_tool"], "read_file");
+        assert!(
+            new[3]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("binary")),
+            "tool failure must be recorded as a failure: {}",
+            new[3]
+        );
+        assert!(new[1].get("error").is_none());
+    }
+
+    #[tokio::test]
+    async fn read_file_non_utf8_pagination_is_lossless() {
+        let (env, tokens) = setup();
+        // Shift-JIS 風の非 UTF-8 を含む約700KB：offset 継続で欠落・重複がない。
+        let unit: &[u8] = b"\x82\xa0abc\n";
+        let mut data = Vec::new();
+        while data.len() < 700 * 1024 {
+            data.extend_from_slice(unit);
+        }
+        let size = data.len() as u64;
+        std::fs::write(env.dir.join("root").join("sjis.txt"), &data).unwrap();
+        let mut offset = 0u64;
+        let mut pages = 0;
+        loop {
+            let (code, resp) = tool_call(
+                &env,
+                &tokens.mcp,
+                "read_file",
+                json!({"root": "fixture", "path": "sjis.txt", "offset": offset}),
+            )
+            .await;
+            assert_eq!(code, 200);
+            assert_eq!(resp["result"]["isError"], false);
+            let page = tool_json(&resp);
+            let returned = page["returned_bytes"].as_u64().unwrap();
+            assert!(returned > 0, "page at {offset} made no progress");
+            assert_eq!(page["offset"].as_u64().unwrap(), offset);
+            offset += returned;
+            pages += 1;
+            if page["truncated"] == false {
+                break;
+            }
+            assert!(pages < 20, "pagination did not terminate");
+        }
+        assert_eq!(offset, size, "pages must cover the file exactly");
+        assert!(pages >= 2);
+    }
+
+    #[tokio::test]
+    async fn read_file_final_body_within_cap_for_quotes() {
+        let (env, tokens) = setup();
+        // 引号だけのファイル：二重エンコードでも最終本文が上限＋封筒内に収まる。
+        std::fs::write(
+            env.dir.join("root").join("quotes.txt"),
+            "\"".repeat(600 * 1024),
+        )
+        .unwrap();
+        let body = rpc_body(
+            7,
+            "tools/call",
+            json!({"name": "read_file", "arguments": {"root": "fixture", "path": "quotes.txt"}}),
+            PROTOCOL_VERSION,
+        );
+        let (code, bytes, _) = send_raw(
+            &env,
+            Some(&tokens.mcp),
+            body,
+            good_headers("tools/call", Some("read_file")),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(
+            bytes.len() <= MAX_MCP_READ_BYTES as usize + 1024,
+            "final body {} exceeds cap + envelope",
+            bytes.len()
+        );
+        let resp: Value = serde_json::from_slice(&bytes).unwrap();
+        let page = tool_json(&resp);
+        let mut offset = page["returned_bytes"].as_u64().unwrap();
+        assert_eq!(page["truncated"], true);
+        // 継続読みで残りが全て取れる（引号は最終本文で4バイト/文字）。
+        loop {
+            let (code, resp) = tool_call(
+                &env,
+                &tokens.mcp,
+                "read_file",
+                json!({"root": "fixture", "path": "quotes.txt", "offset": offset}),
+            )
+            .await;
+            assert_eq!(code, 200);
+            let page = tool_json(&resp);
+            offset += page["returned_bytes"].as_u64().unwrap();
+            if page["truncated"] == false {
+                break;
+            }
+        }
+        assert_eq!(offset, 600 * 1024);
+    }
+
+    #[tokio::test]
+    async fn search_scan_does_not_block_policy_change() {
+        let (env, tokens) = setup();
+        // 走査に時間がかかるツリー（hard link で実体は1つ）。
+        let many = env.dir.join("root").join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        let line = format!("{}\n", "x".repeat(100));
+        std::fs::write(many.join("f0000.txt"), line.repeat(10_000)).unwrap();
+        for i in 1..250 {
+            std::fs::hard_link(many.join("f0000.txt"), many.join(format!("f{i:04}.txt"))).unwrap();
+        }
+        let app = env.app.clone();
+        let token = tokens.mcp.clone();
+        let search = tokio::spawn(async move {
+            let body = rpc_body(
+                7,
+                "tools/call",
+                json!({"name": "search", "arguments": {"root": "fixture", "path": "many", "query": "zzz-absent-needle"}}),
+                PROTOCOL_VERSION,
+            );
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/agent/v1/mcp")
+                .header("host", "127.0.0.1")
+                .header("authorization", format!("Bearer {token}"));
+            for (name, value) in good_headers("tools/call", Some("search")) {
+                builder = builder.header(name, value);
+            }
+            let req = builder.body(Body::from(body.to_string())).unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        });
+        // 走査開始を待ってから権限変更（書き込みロック）が即座に通ることを確認。
+        // ロックを保持していれば save は走査終了まで止まり、検索は成功で返る。
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!search.is_finished(), "scan finished before policy change");
+        let started = Instant::now();
+        set_policy(&env, GrantScope::Folders, GrantScope::Folders);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "policy change blocked for {:?}",
+            started.elapsed()
+        );
+        let (code, resp) = search.await.unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(tool_text(&resp).contains("file access changed"));
+    }
+
+    #[tokio::test]
+    async fn host_allowlist_blocks_rebinding_and_normalizes() {
+        let (env, tokens) = setup();
+        let discover = |host: Option<&str>, origin: Option<&str>| {
+            let mut headers = good_headers("server/discover", None);
+            if let Some(host) = host {
+                headers.push(("Host".to_string(), host.to_string()));
+            }
+            if let Some(origin) = origin {
+                headers.push(("Origin".to_string(), origin.to_string()));
+            }
+            headers
+        };
+        let body = || rpc_body(1, "server/discover", json!({}), PROTOCOL_VERSION);
+        // 許可外 Host は認証前 403（Origin を揃えた rebinding でも）。
+        for (host, origin) in [
+            (Some("evil.example.com"), Some("https://evil.example.com")),
+            (Some("evil.example.com:443"), None),
+        ] {
+            let (code, resp) = send(&env, Some(&tokens.mcp), body(), discover(host, origin)).await;
+            assert_eq!(code, 403, "host={host:?}");
+            assert_eq!(resp["error"], "host_not_allowed");
+        }
+        // Host ヘッダ自体が無い場合も 403。
+        let req = Request::builder()
+            .method("POST")
+            .uri("/agent/v1/mcp")
+            .header("authorization", format!("Bearer {}", tokens.mcp))
+            .header("mcp-method", "server/discover")
+            .header("mcp-protocol-version", PROTOCOL_VERSION)
+            .body(Body::from(body().to_string()))
+            .unwrap();
+        let resp = env.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        // ループバック各種表記は通過（大文字・末尾ドット・ポート付き含む）。
+        for host in [
+            "localhost",
+            "LOCALHOST:18790",
+            "localhost.",
+            "127.0.0.1",
+            "127.0.0.1:18790",
+            "[::1]",
+            "[::1]:18790",
+        ] {
+            let (code, _) = send(&env, Some(&tokens.mcp), body(), discover(Some(host), None)).await;
+            assert_eq!(code, 200, "host={host}");
+        }
+        // 設定追加ホストは正規化して一致（大文字・末尾ドット・ポート）。
+        env.state
+            .set_mcp_allowed_hosts(vec!["MyPC.tail123.ts.net.".to_string()]);
+        for host in [
+            "mypc.tail123.ts.net",
+            "MYPC.TAIL123.TS.NET:443",
+            "mypc.tail123.ts.net.",
+        ] {
+            let (code, _) = send(&env, Some(&tokens.mcp), body(), discover(Some(host), None)).await;
+            assert_eq!(code, 200, "host={host}");
+        }
+        let (code, _) = send(
+            &env,
+            Some(&tokens.mcp),
+            body(),
+            discover(Some("other.tail123.ts.net"), None),
+        )
+        .await;
+        assert_eq!(code, 403);
+    }
+
+    #[tokio::test]
+    async fn unsupported_header_version_precedes_meta_validation() {
+        let (env, tokens) = setup();
+        // 旧クライアントの initialize（_meta 無し）＋非対応ヘッダ版 → -32022。
+        let mut headers = good_headers("initialize", None);
+        headers.retain(|(name, _)| name != "MCP-Protocol-Version");
+        headers.push(("MCP-Protocol-Version".to_string(), "2025-11-25".to_string()));
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}},
+        });
+        let (code, resp) = send(&env, Some(&tokens.mcp), body, headers).await;
+        assert_eq!(code, 400);
+        assert_eq!(resp["error"]["code"], -32022);
+        assert_eq!(resp["error"]["data"]["supported"], json!(["2026-07-28"]));
+        assert_eq!(resp["error"]["data"]["requested"], "2025-11-25");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hard_link_to_denied_files_is_refused_by_identity() {
+        let (env, tokens) = setup();
+        // 許可ルート内に令牌保管へのハードリンクを置く（パスは正規の根内）。
+        let link = env.dir.join("root").join("linked-tokens.json");
+        std::fs::hard_link(env.dir.join("agent-tokens.json"), &link).unwrap();
+        let (code, resp) = tool_call(
+            &env,
+            &tokens.mcp,
+            "read_file",
+            json!({"root": "fixture", "path": "linked-tokens.json"}),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(tool_text(&resp), "file access denied");
+        // search でも除外される（中身の断片が一致行に出ない）。
+        let store = std::fs::read_to_string(env.dir.join("agent-tokens.json")).unwrap();
+        let needle = &store[10..30];
+        let (code, resp) = tool_call(
+            &env,
+            &tokens.mcp,
+            "search",
+            json!({"root": "fixture", "query": needle}),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], false);
+        let found = tool_json(&resp);
+        assert!(
+            found["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|hit| hit["path"] != "linked-tokens.json"),
+            "hard-linked token store must not be searched: {found}"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_kind_cannot_switch_on_update() {
+        let (env, tokens) = setup();
+        // 通常 → MCP への切替は拒否。
+        let to_mcp = env.access.update_agent_token(
+            &tokens.classic_id,
+            AgentTokenUpdate {
+                note: "switch".into(),
+                enabled: true,
+                scopes: AgentTokenScopes {
+                    search: false,
+                    read: false,
+                    write: false,
+                    exec: false,
+                    mcp: true,
+                },
+                roots: None,
+            },
+            false,
+        );
+        assert!(to_mcp.is_err());
+        // MCP → 通常への切替も拒否。
+        let to_classic = env.access.update_agent_token(
+            &tokens.mcp_id,
+            AgentTokenUpdate {
+                note: "switch".into(),
+                enabled: true,
+                scopes: AgentTokenScopes {
+                    search: true,
+                    read: true,
+                    write: false,
+                    exec: false,
+                    mcp: false,
+                },
+                roots: None,
+            },
+            false,
+        );
+        assert!(to_classic.is_err());
+        // 同じ種類の範囲変更は可能。
+        let same_kind = env.access.update_agent_token(
+            &tokens.classic_id,
+            AgentTokenUpdate {
+                note: "same".into(),
+                enabled: true,
+                scopes: AgentTokenScopes {
+                    search: false,
+                    read: true,
+                    write: false,
+                    exec: false,
+                    mcp: false,
+                },
+                roots: None,
+            },
+            false,
+        );
+        assert!(same_kind.is_ok());
+    }
+
     #[test]
     fn legacy_scope_json_without_mcp_field_loads_as_denied() {
         // 旧令牌存储没有 mcp 字段：反序列化按未授权（false）加载。
@@ -2166,9 +2871,21 @@ mod tests {
     }
 
     #[test]
-    fn clamp_json_text_counts_escape_costs() {
-        assert_eq!(clamp_json_text("abc", 10), ("abc".to_string(), false));
-        // 每个引号 JSON 编码后 2 字节：上限 5 只容得下 2 个。
-        assert_eq!(clamp_json_text("\"\"\"", 5), ("\"\"".to_string(), true));
+    fn decode_read_prefix_counts_final_encoding_and_source_bytes() {
+        assert_eq!(decode_read_prefix(b"abc", true, 10), ("abc".to_string(), 3));
+        // 引号は最終本文で4バイト：budget 9 では2個（8バイト）まで。
+        assert_eq!(
+            decode_read_prefix(b"\"\"\"", true, 9),
+            ("\"\"".to_string(), 2)
+        );
+        // 非 UTF-8 は置換表示だが消費は元バイト数。
+        let (text, consumed) = decode_read_prefix(&[0x82, 0xa0, b'a'], true, 100);
+        assert_eq!(consumed, 3);
+        assert!(text.ends_with('a'));
+        // 末尾の不完全列は EOF でなければ残す。
+        let (text, consumed) = decode_read_prefix(&[b'a', 0xe3, 0x81], false, 100);
+        assert_eq!((text.as_str(), consumed), ("a", 1));
+        let (_, consumed) = decode_read_prefix(&[b'a', 0xe3, 0x81], true, 100);
+        assert_eq!(consumed, 3);
     }
 }

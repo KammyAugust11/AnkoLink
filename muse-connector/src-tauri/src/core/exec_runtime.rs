@@ -905,6 +905,8 @@ impl ExecRuntime {
                 bytes: None,
                 search_backend: None,
                 search_ms: None,
+                mcp_method: None,
+                mcp_tool: None,
                 token_id: token_id.map(str::to_owned),
                 token_name: token_name.map(str::to_owned),
                 actor: actor.map(str::to_owned),

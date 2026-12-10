@@ -485,17 +485,19 @@ impl AccessRuntime {
             && !record.scopes.read
             && !record.scopes.write
             && !record.scopes.exec;
+        // MCP search 是内容検索＝読み取り。生效範囲は Read 権限の根のみで判定し、
+        // ファイル名検索用の Search 権限だけでは MCP は有効にならない。
         let mut mcp_roots = BTreeMap::new();
-        if mcp_only {
-            if let Some(policy) = policy {
-                for op in [Operation::Read, Operation::Search] {
-                    if let Some(roots) =
-                        self.roots_for_policy_and_principal_checked(policy, &principal, op, true)
-                    {
-                        mcp_roots.extend(roots);
-                    }
-                }
-            }
+        if mcp_only
+            && let Some(policy) = policy
+            && let Some(roots) = self.roots_for_policy_and_principal_checked(
+                policy,
+                &principal,
+                Operation::Read,
+                true,
+            )
+        {
+            mcp_roots = roots;
         }
         let effective_mcp = !mcp_roots.is_empty();
         let mut union = BTreeSet::new();
@@ -546,6 +548,17 @@ impl AccessRuntime {
         record: &AgentTokenRecord,
     ) -> bool {
         let principal = AgentPrincipal::from_record(record);
+        // MCP 唯一範囲令牌は Read 権限の根で判定（内容検索＝読み取り）。
+        if principal.allows_mcp()
+            && !principal.scopes.search
+            && !principal.scopes.read
+            && !principal.scopes.write
+            && !principal.scopes.exec
+        {
+            return self
+                .roots_for_policy_and_principal_checked(policy, &principal, Operation::Read, true)
+                .is_some_and(|roots| !roots.is_empty());
+        }
         [Operation::Search, Operation::Read, Operation::Write]
             .into_iter()
             .any(|op| {
@@ -807,6 +820,16 @@ impl AccessRuntime {
                 "지정한 Muse 토큰을 찾을 수 없습니다",
             ));
         };
+        // 令牌の種類（mcp か否か）は発行時に固定：同一秘密値のまま通常⇔MCP を
+        // 切り替えさせない（変更は再発行）。
+        if entry.record.scopes.mcp != update.scopes.mcp {
+            return Err(crate::profile::msg(
+                "令牌类型在创建时固定，不能在普通令牌与 MCP 令牌之间切换；请重新创建令牌",
+                "A token's kind is fixed at creation and cannot switch between classic and MCP; create a new token instead",
+                "トークンの種類は作成時に固定され、通常と MCP の間では切り替えできません。再発行してください",
+                "토큰 종류는 생성 시 고정되며 일반 토큰과 MCP 토큰 사이에서 전환할 수 없습니다. 새로 발급하세요",
+            ));
+        }
         let search_affected = entry.record.enabled != update.enabled
             || entry.record.scopes.search != update.scopes.search
             || entry.record.roots != roots;

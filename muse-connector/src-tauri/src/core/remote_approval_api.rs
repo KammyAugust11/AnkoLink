@@ -274,6 +274,8 @@ fn record_audit(
         bytes: None,
         search_backend: None,
         search_ms: None,
+        mcp_method: None,
+        mcp_tool: None,
         token_id: None,
         token_name: None,
         actor,

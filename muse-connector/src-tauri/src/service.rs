@@ -79,6 +79,7 @@ pub struct Snapshot {
     pub legacy_api_enabled: bool,
     pub legacy_api_can_enable: bool,
     pub mcp_enabled: bool,
+    pub mcp_allowed_hosts: Vec<String>,
     pub pending_approvals: Vec<ApprovalView>,
     pub pending_connection_switch: Option<ConnectionSwitchView>,
     pub exec_sessions: Vec<SessionGrantView>,
@@ -263,6 +264,7 @@ impl ServiceController {
         api.attach_access(access.clone());
         api.set_legacy_api_enabled(desktop.legacy_api_enabled);
         api.set_mcp_enabled(desktop.mcp_enabled);
+        api.set_mcp_allowed_hosts(desktop.mcp_allowed_hosts.clone());
         let exec_supported = crate::core::sandbox::platform_exec_supported();
         desktop.exec_enabled &= exec_supported;
         desktop.remote_approval_enabled &= exec_supported;
@@ -448,6 +450,7 @@ impl ServiceController {
             legacy_api_enabled,
             legacy_api_can_enable,
             mcp_enabled: self.api.mcp_enabled(),
+            mcp_allowed_hosts: self.api.mcp_allowed_hosts(),
             pending_approvals: self.exec.pending_approvals(),
             pending_connection_switch: self.connection_switch.pending_view(),
             exec_sessions: self.exec.active_sessions(),
@@ -1255,6 +1258,8 @@ impl ServiceController {
                     bytes: None,
                     search_backend: None,
                     search_ms: None,
+                    mcp_method: None,
+                    mcp_tool: None,
                     token_id: Some(view.token_id),
                     token_name: Some(crate::core::agent_tokens::format_token_label(
                         view.muse_name.as_deref(),
@@ -1299,6 +1304,8 @@ impl ServiceController {
                     bytes: None,
                     search_backend: None,
                     search_ms: None,
+                    mcp_method: None,
+                    mcp_tool: None,
                     token_id: Some(token_id),
                     token_name: Some(token_label),
                     actor: Some("desktop:local".into()),
@@ -2527,6 +2534,20 @@ impl ServiceController {
                 },
             ),
         );
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    /// MCP Host 許可リストの追加分を更新する（正規化・重複除去して永続化）。
+    pub async fn set_mcp_allowed_hosts(&self, hosts: Vec<String>) -> Result<(), String> {
+        let _access_update = self.access_update.lock().await;
+        let _runtime = self.runtime.lock().await;
+        let normalized = crate::core::api::normalize_allowed_hosts(hosts);
+        self.update_desktop(|state| {
+            state.mcp_allowed_hosts = normalized.clone();
+            Ok(true)
+        })?;
+        self.api.set_mcp_allowed_hosts(normalized);
         self.status.send_modify(|_| {});
         Ok(())
     }

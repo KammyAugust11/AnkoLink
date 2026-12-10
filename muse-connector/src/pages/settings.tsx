@@ -5,6 +5,7 @@ import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel, FieldContent, FieldDescription } from "@/components/ui/field";
 import { Switch } from "@/components/ui/switch";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import LogExportDialog from "@/components/log-export-dialog";
 import type { Confirmation } from "@/components/feedback";
@@ -21,6 +22,50 @@ const indexLabels = {
   cleared: "索引已清除，自动建库已暂停",
   clear_failed: "索引清除失败，自动建库已暂停",
 } as const satisfies Record<IndexStatus["state"], string>;
+
+function McpAllowedHostsField({
+  initialHosts,
+  busy,
+  onSave,
+}: {
+  initialHosts: string[];
+  busy: boolean;
+  onSave: (hosts: string[]) => void;
+}) {
+  const { t } = useLanguage();
+  const [value, setValue] = useState(initialHosts.join(", "));
+  return (
+    <Field>
+      <FieldLabel htmlFor="mcp-allowed-hosts">{t("MCP 允许的主机名")}</FieldLabel>
+      <div className="flex gap-2">
+        <Input
+          id="mcp-allowed-hosts"
+          value={value}
+          disabled={busy}
+          placeholder="example.ts.net"
+          onChange={(event) => setValue(event.target.value)}
+        />
+        <Button
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            onSave(
+              value
+                .split(/[\n,]/)
+                .map((host) => host.trim())
+                .filter(Boolean),
+            )
+          }
+        >
+          {t("保存")}
+        </Button>
+      </div>
+      <FieldDescription>
+        {t("逗号分隔多个主机名。localhost 与回环地址始终允许；通过 Tailscale Funnel 等公开时，请添加其主机名（例如 xxx.ts.net）。")}
+      </FieldDescription>
+    </Field>
+  );
+}
 
 export default function Settings({
   bridge,
@@ -295,6 +340,15 @@ export default function Settings({
               }}
             />
           </Field>
+
+          <McpAllowedHostsField
+            key={(s.mcp_allowed_hosts ?? []).join(",")}
+            initialHosts={s.mcp_allowed_hosts ?? []}
+            busy={!!busy}
+            onSave={(hosts) =>
+              void run(t("正在保存 MCP 允许的主机名"), "set_mcp_allowed_hosts", { hosts }, t("MCP 允许的主机名已保存"))
+            }
+          />
 
           <Field orientation="horizontal">
             <FieldContent>

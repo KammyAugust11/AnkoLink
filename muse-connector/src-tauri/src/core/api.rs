@@ -24,7 +24,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, OriginalUri, Path as AxumPath, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::Serialize;
@@ -215,6 +215,7 @@ struct Inner {
     token_update: RwLock<()>,
     legacy_enabled: AtomicBool,
     mcp_enabled: AtomicBool,
+    mcp_allowed_hosts: RwLock<Vec<String>>,
     audit: Audit,
     options: ApiOptions,
     rate: Mutex<HashMap<String, (Instant, u64)>>,
@@ -254,6 +255,7 @@ impl ApiState {
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
                     mcp_enabled: AtomicBool::new(false),
+                    mcp_allowed_hosts: RwLock::new(Vec::new()),
                     audit,
                     options: ApiOptions::default(),
                     rate: Mutex::new(HashMap::new()),
@@ -293,6 +295,7 @@ impl ApiState {
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
                     mcp_enabled: AtomicBool::new(false),
+                    mcp_allowed_hosts: RwLock::new(Vec::new()),
                     audit,
                     options,
                     rate: Mutex::new(HashMap::new()),
@@ -332,6 +335,28 @@ impl ApiState {
     }
     pub fn set_mcp_enabled(&self, enabled: bool) {
         self.inner.mcp_enabled.store(enabled, Ordering::Relaxed);
+    }
+    /// MCP 追加許可ホスト（正規化済み）。ループバックは常に許可される。
+    pub fn mcp_allowed_hosts(&self) -> Vec<String> {
+        self.inner.mcp_allowed_hosts.read().unwrap().clone()
+    }
+    pub fn set_mcp_allowed_hosts(&self, hosts: Vec<String>) {
+        *self.inner.mcp_allowed_hosts.write().unwrap() = normalize_allowed_hosts(hosts);
+    }
+    /// Host ヘッダが MCP 許可リストに一致するか（DNS rebinding 対策：
+    /// Origin と Host を揃えた攻撃者ドメインもここで落ちる）。
+    pub(crate) fn mcp_host_allowed(&self, host_header: Option<&str>) -> bool {
+        let Some(host) = host_header.and_then(normalize_host) else {
+            return false;
+        };
+        matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+            || self
+                .inner
+                .mcp_allowed_hosts
+                .read()
+                .unwrap()
+                .iter()
+                .any(|allowed| *allowed == host)
     }
     pub(crate) fn file_jobs(&self) -> Arc<Semaphore> {
         self.inner.file_jobs.clone()
@@ -599,26 +624,54 @@ fn gate(state: &ApiState, parts: &axum::http::request::Parts) -> Gate {
     }
 }
 
-/// MCP 总开关关闭时的响应：与 `gate` 对旧版 /api 的 NotFound 语义一致 ——
-/// 未鉴权请求先过限流，端点存在性不因持有凭证而泄露。
-pub(crate) async fn mcp_disabled_response(
-    state: &ApiState,
-    parts: &axum::http::request::Parts,
-) -> Response {
-    // 关闭态回空 body 404（限流时 429 同样空 body）：与开启态未知方法的
-    // 404（带 -32601 错误体）可区分，且不泄露端点存在性与令牌有效性。
-    let code = if allow_unauth(state, &client_of(parts)) {
-        404
+/// Host 表記の正規化：小文字化、末尾ドット除去、ポート除去
+/// （`[::1]:8080` → `::1`、`Example.COM.:443` → `example.com`）。
+/// 空・空白・`/`・`@` を含むものは不正として None。
+pub(crate) fn normalize_host(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?'))
+    {
+        return None;
+    }
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        // [IPv6] または [IPv6]:port
+        let (addr, tail) = rest.split_once(']')?;
+        if !tail.is_empty()
+            && !tail
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        addr
+    } else if raw.matches(':').count() == 1 {
+        let (host, port) = raw.split_once(':')?;
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        host
     } else {
-        429
+        // コロン無し（ホスト名/IPv4）または素の IPv6 アドレス。
+        raw
     };
-    state.hit(false);
-    let state = state.clone();
-    let parts = parts.clone();
-    blocking_response(state.inner.control_jobs.clone(), move || {
-        respond_empty(&state, &parts, code, false)
-    })
-    .await
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// 設定された追加許可ホストを正規化・重複除去する（不正な項目は落とす）。
+pub(crate) fn normalize_allowed_hosts(hosts: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for host in hosts {
+        if let Some(normalized) = normalize_host(&host)
+            && !out.contains(&normalized)
+        {
+            out.push(normalized);
+        }
+    }
+    out
 }
 
 /// MCP 端点专用前置：只接受唯一范围为 mcp 的令牌（见 AccessRuntime::authenticate_mcp_token），
@@ -797,6 +850,87 @@ pub(crate) fn respond(
     respond_with_search(state, parts, code, body, authed, root, path, bytes, None)
 }
 
+/// MCP 端点审计附加信息：方法/工具名均取自请求体（请求头只作一致性校验）；
+/// 工具级失败（HTTP 200 + isError）经 `error` 记录为失败，不与成功混同。
+pub(crate) struct McpAuditInfo {
+    pub method: Option<String>,
+    pub tool: Option<String>,
+    pub error: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn respond_mcp(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    code: u16,
+    body: impl Serialize,
+    authed: bool,
+    root: Option<&str>,
+    path: Option<&str>,
+    bytes: Option<u64>,
+    mcp: &McpAuditInfo,
+) -> Response {
+    let error = mcp
+        .error
+        .as_deref()
+        .and_then(super::audit::sanitize_audit_error);
+    let info = McpAuditInfo {
+        method: mcp.method.clone(),
+        tool: mcp.tool.clone(),
+        error,
+    };
+    record_response(
+        state,
+        parts,
+        code,
+        authed,
+        root,
+        path,
+        bytes,
+        None,
+        info.error.clone(),
+        Some(&info),
+    );
+    let mut response = json_resp(code, &body);
+    if state.agent {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
+}
+
+/// MCP 通知受理（202 空 body）：审计带请求体的方法名。
+pub(crate) fn respond_empty_mcp(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    code: u16,
+    authed: bool,
+    method: Option<String>,
+) -> Response {
+    let info = McpAuditInfo {
+        method,
+        tool: None,
+        error: None,
+    };
+    record_response(
+        state,
+        parts,
+        code,
+        authed,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&info),
+    );
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+    resp
+}
+
 /// 空 body 响应（MCP 关闭时的 404、通知受理的 202）：审计与统计照常记录，
 /// 只是不携带任何响应体——关闭态 404 因此与开启态未知方法的 404 可区分。
 pub(crate) fn respond_empty(
@@ -805,7 +939,9 @@ pub(crate) fn respond_empty(
     code: u16,
     authed: bool,
 ) -> Response {
-    record_response(state, parts, code, authed, None, None, None, None, None);
+    record_response(
+        state, parts, code, authed, None, None, None, None, None, None,
+    );
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
     resp
@@ -822,6 +958,7 @@ fn record_response(
     bytes: Option<u64>,
     search: Option<(&'static str, u64)>,
     error: Option<String>,
+    mcp: Option<&McpAuditInfo>,
 ) {
     let endpoint = parts
         .extensions
@@ -900,10 +1037,13 @@ fn record_response(
         bytes,
         search_backend: search.map(|(backend, _)| backend),
         search_ms: search.map(|(_, elapsed)| elapsed),
+        mcp_method: mcp.and_then(|info| info.method.clone()),
+        mcp_tool: mcp.and_then(|info| info.tool.clone()),
         token_id,
         token_name,
         actor: None,
-        error: if code >= 400 { error } else { None },
+        // MCP 工具级失败以 HTTP 200 返回，靠 error 字段与成功区分。
+        error,
     });
 }
 
@@ -927,7 +1067,9 @@ fn respond_with_search(
     } else {
         None
     };
-    record_response(state, parts, code, authed, root, path, bytes, search, error);
+    record_response(
+        state, parts, code, authed, root, path, bytes, search, error, None,
+    );
     let mut response = json_resp(code, &body);
     if state.agent {
         response.headers_mut().insert(
@@ -965,12 +1107,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/roots", get(agent_roots))
         .route("/locations/desktop", get(agent_desktop))
         .route("/search", post(agent_search))
-        .route(
-            "/mcp",
-            post(super::mcp::endpoint)
-                .get(super::mcp::unsupported_method)
-                .delete(super::mcp::unsupported_method),
-        )
+        // 全メソッドを入口で受ける：OFF 時は未知パスと区別できない応答に
+        // 揃えるため、axum の 405/Allow に落とさない。
+        .route("/mcp", any(super::mcp::entry))
         .route("/list", get(list))
         .route("/read", get(read))
         .route("/write", post(write_ep))
@@ -1987,6 +2126,7 @@ fn read_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
                 Some(&root_name),
                 Some(&rel),
                 Some(bytes_read),
+                None,
                 None,
                 None,
             );
@@ -3124,7 +3264,7 @@ fn rotate_token_sync(s: ApiState, parts: axum::http::request::Parts) -> Response
     }
 }
 
-async fn not_found(State(s): State<ApiState>, req: Request) -> Response {
+pub(crate) async fn not_found(State(s): State<ApiState>, req: Request) -> Response {
     let (parts, _) = req.into_parts();
     blocking_response(s.inner.control_jobs.clone(), move || {
         not_found_sync(s, parts)
@@ -5787,6 +5927,8 @@ mod tests {
             bytes: None,
             search_backend: None,
             search_ms: None,
+            mcp_method: None,
+            mcp_tool: None,
             token_id: Some(tok_a.token.id.clone()),
             token_name: Some("diag-a".into()),
             actor: Some("remote_web:dev_999 (PrivatePhone)".into()),
@@ -5805,6 +5947,8 @@ mod tests {
             bytes: None,
             search_backend: None,
             search_ms: None,
+            mcp_method: None,
+            mcp_tool: None,
             token_id: Some(tok_a.token.id.clone()),
             token_name: Some("diag-a".into()),
             actor: Some("remote_web:dev_999 (PrivatePhone)".into()),
@@ -5823,6 +5967,8 @@ mod tests {
             bytes: None,
             search_backend: None,
             search_ms: None,
+            mcp_method: None,
+            mcp_tool: None,
             token_id: Some(tok_a.token.id.clone()),
             token_name: Some("diag-a".into()),
             actor: Some("remote_web:dev_999 (PrivatePhone)".into()),

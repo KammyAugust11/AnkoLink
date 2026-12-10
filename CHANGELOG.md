@@ -8,7 +8,7 @@
 
 ### 新增功能
 - **新增默认关闭的只读 MCP 端点**：开启后，支持 Model Context Protocol（2026-07-28 无状态修订）的客户端可通过 `POST /agent/v1/mcp` 以 `list_dir`、`read_file`、`search` 三个只读工具访问已授权文件夹；不提供写入与命令执行，关闭时端点按不存在返回空 body 404。
-  - 新增 `core/mcp.rs` 实现 Streamable HTTP 传输（`server/discover`、`tools/list`、`tools/call`；校验 `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` 请求头与 `_meta` 一致性、Base64 哨兵解码、`Origin` 防 DNS rebinding、拒绝批量数组，通知回 202 空 body，未知方法回 404 + `-32601`）。令牌新增 `mcp` 权限且与经典权限互斥（发行与验证双侧强制，旧令牌存储缺字段按未授权加载）；遍历每个条目打开前重新规范化并做包含校验，经 `core/handle` 句柄层只读普通文件，MuseLink 自身数据目录整体拒绝；`read_file` 单次上限 512 KiB（按 JSON 编码后尺寸、读取中硬截止、支持 offset 续读），`search` 有结果数/输出字节/扫描文件数/深度/墙钟/并发多重上限；每次调用经既有审计路径记录（主体为令牌 ID）。设置开关经 `DesktopState.mcp_enabled` 持久化（默认关），并已在设置页「兼容性」提供开关（开启前确认）、在令牌新建/编辑弹窗提供 `mcp` 权限开关（与经典权限互斥联动）、在令牌列表展示 MCP 只读生效状态；界面文案同步中、英、日、韩四语。
+  - 新增 `core/mcp.rs` 实现 Streamable HTTP 传输（`server/discover`、`tools/list`、`tools/call`；校验 `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` 请求头与 `_meta` 一致性、Base64 哨兵解码、`Origin` 防 DNS rebinding、拒绝批量数组，通知回 202 空 body，未知方法回 404 + `-32601`）。令牌新增 `mcp` 权限且与经典权限互斥（发行与验证双侧强制，旧令牌存储缺字段按未授权加载）；遍历每个条目打开前重新规范化并做包含校验，经 `core/handle` 句柄层只读普通文件，MuseLink 自身数据目录整体拒绝；`read_file` 单次上限 512 KiB（按 JSON 编码后尺寸、读取中硬截止、支持 offset 续读），`search` 有结果数/输出字节/扫描文件数/深度/墙钟/并发多重上限；每次调用经既有审计路径记录（主体为令牌 ID）。设置开关经 `DesktopState.mcp_enabled` 持久化（默认关），并已在设置页「兼容性」提供开关（开启前确认）、在令牌新建/编辑弹窗提供 `mcp` 权限开关（与经典权限互斥联动）、在令牌列表展示 MCP 只读生效状态；界面文案同步中、英、日、韩四语。MCP 的 `search` 为内容搜索，按读取权限判定（仅有文件名搜索权限不足以启用 MCP）；审计记录包含请求体中的方法与工具名，工具级失败以 `error` 字段与成功区分，路径拒绝以 `isError` 工具结果返回。端点另有 Host 允许名单（回环地址始终允许，可在设置中添加 Tailscale Funnel 等公开主机名）以防 DNS rebinding，关闭时与未知路径不可区分；自身数据文件按文件同一性拒绝（硬链接亦然），令牌类型在创建时固定、编辑时不可切换。
 
 ## [v0.6.3] - 2026-12-10
 
