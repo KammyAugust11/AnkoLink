@@ -6585,6 +6585,7 @@ mod tests {
                 read: true,
                 write: true,
                 exec: true,
+                mcp: false,
             },
             roots: None,
         };
