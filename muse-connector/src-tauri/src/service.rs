@@ -2567,7 +2567,15 @@ impl ServiceController {
     pub async fn set_mcp_allowed_hosts(&self, hosts: Vec<String>) -> Result<(), String> {
         let _access_update = self.access_update.lock().await;
         let _runtime = self.runtime.lock().await;
-        let normalized = crate::core::api::normalize_allowed_hosts(hosts);
+        let normalized = crate::core::api::parse_allowed_hosts(hosts).map_err(|invalid| {
+            crate::profile::msgf(
+                "以下主机名无效，未保存：{}（请输入主机名本身，如 xxx.ts.net；不支持通配符）",
+                "Invalid hostname(s), nothing saved: {} (enter the hostname itself, e.g. xxx.ts.net; wildcards are not supported)",
+                "次のホスト名が不正なため保存しませんでした：{}（xxx.ts.net のようにホスト名そのものを入力してください。ワイルドカードは使えません）",
+                "다음 호스트 이름이 잘못되어 저장하지 않았습니다: {} (xxx.ts.net처럼 호스트 이름 자체를 입력하세요. 와일드카드는 사용할 수 없습니다)",
+                &[&invalid.join(", ")],
+            )
+        })?;
         self.update_desktop(|state| {
             state.mcp_allowed_hosts = normalized.clone();
             Ok(true)

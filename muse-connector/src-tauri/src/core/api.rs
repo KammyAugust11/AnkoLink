@@ -681,17 +681,59 @@ pub(crate) fn normalize_host(raw: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+/// 許可ホスト入力1件の正規化。URL 形式（`https://host:port/path`）や
+/// userinfo 付きでもホスト名だけを取り出す。ワイルドカードは
+/// どのホストにも一致しないため不正として弾く（B-2）。
+fn normalize_allowed_host(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.contains('*') {
+        return None;
+    }
+    if raw.contains("://") {
+        return host_from_url(raw);
+    }
+    let authority = raw.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    normalize_host(authority)
+}
+
 /// 設定された追加許可ホストを正規化・重複除去する（不正な項目は落とす）。
+/// 保存済み設定やトンネル自動許可など、内部由来の値用。
 pub(crate) fn normalize_allowed_hosts(hosts: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for host in hosts {
-        if let Some(normalized) = normalize_host(&host)
+        if let Some(normalized) = normalize_allowed_host(&host)
             && !out.contains(&normalized)
         {
             out.push(normalized);
         }
     }
     out
+}
+
+/// ユーザー入力の許可ホストを正規化する。不正な項目があれば
+/// 黙って捨てず、その項目名を Err で返す（B-2）。
+pub(crate) fn parse_allowed_hosts(hosts: Vec<String>) -> Result<Vec<String>, Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut invalid: Vec<String> = Vec::new();
+    for host in hosts {
+        if host.trim().is_empty() {
+            continue;
+        }
+        match normalize_allowed_host(&host) {
+            Some(normalized) => {
+                if !out.contains(&normalized) {
+                    out.push(normalized);
+                }
+            }
+            None => invalid.push(host.trim().to_string()),
+        }
+    }
+    if invalid.is_empty() {
+        Ok(out)
+    } else {
+        Err(invalid)
+    }
 }
 
 /// 公開 URL（`https://host:port/path`）からホスト名だけを取り出す。

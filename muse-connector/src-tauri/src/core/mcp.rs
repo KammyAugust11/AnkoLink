@@ -2758,6 +2758,23 @@ mod tests {
         )
         .await;
         assert_eq!(code, 403);
+
+        // B-2: URL 形式・パス付き・userinfo 付きは正規化され、
+        // ワイルドカードは黙殺されずエラーになる。
+        assert_eq!(
+            api::parse_allowed_hosts(vec![
+                "https://a.ts.net".to_string(),
+                "d.ts.net/path".to_string(),
+                "user@e.ts.net".to_string(),
+                "https://f.ts.net:8443/x?y=1".to_string(),
+            ])
+            .unwrap(),
+            vec!["a.ts.net", "d.ts.net", "e.ts.net", "f.ts.net"]
+        );
+        assert_eq!(
+            api::parse_allowed_hosts(vec!["*.ts.net".to_string()]).unwrap_err(),
+            vec!["*.ts.net".to_string()]
+        );
     }
 
     #[tokio::test]
