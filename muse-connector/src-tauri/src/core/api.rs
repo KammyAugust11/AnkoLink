@@ -1003,22 +1003,6 @@ pub(crate) fn respond_empty_mcp(
     resp
 }
 
-/// 空 body 响应（MCP 关闭时的 404、通知受理的 202）：审计与统计照常记录，
-/// 只是不携带任何响应体——关闭态 404 因此与开启态未知方法的 404 可区分。
-pub(crate) fn respond_empty(
-    state: &ApiState,
-    parts: &axum::http::request::Parts,
-    code: u16,
-    authed: bool,
-) -> Response {
-    record_response(
-        state, parts, code, authed, None, None, None, None, None, None,
-    );
-    let mut resp = Response::new(Body::empty());
-    *resp.status_mut() = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
-    resp
-}
-
 #[allow(clippy::too_many_arguments)]
 fn record_response(
     state: &ApiState,
