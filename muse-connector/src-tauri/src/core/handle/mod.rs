@@ -41,6 +41,20 @@ pub(crate) fn file_identity(file: &std::fs::File) -> Option<DirectoryId> {
     identify(file).ok()
 }
 
+/// Number of hard links to an already-open file, when the platform
+/// reports it (Unix `nlink`, Windows `nNumberOfLinks`).
+pub(crate) fn link_count(file: &std::fs::File) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|meta| meta.nlink())
+    }
+    #[cfg(windows)]
+    {
+        windows::link_count(file).ok()
+    }
+}
+
 fn identify(file: &std::fs::File) -> Result<DirectoryId, Error> {
     #[cfg(unix)]
     let (volume, object) = {

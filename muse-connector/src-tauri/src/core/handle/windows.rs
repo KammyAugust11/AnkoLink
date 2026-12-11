@@ -188,6 +188,14 @@ pub(super) fn file_id(file: &File) -> Result<(u64, u64), Error> {
     ))
 }
 
+pub(super) fn link_count(file: &File) -> Result<u64, Error> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(raw(file), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(u64::from(info.nNumberOfLinks))
+}
+
 fn attributes(file: &File) -> Result<u32, Error> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(raw(file), &mut info) } == 0 {

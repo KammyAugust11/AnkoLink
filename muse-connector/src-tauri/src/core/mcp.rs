@@ -687,12 +687,10 @@ fn tool_definitions() -> Value {
 
 /// MuseLink 自身数据目录（配置、文件令牌、审计日志所在目录）整体不可经 /mcp 读取，
 /// 即使它落在某个授权根内；令牌存储（agent-tokens.json）与该目录同址，一并覆盖。
+#[derive(Clone)]
 struct DenyList {
     homes: Vec<PathBuf>,
     files: Vec<PathBuf>,
-    /// 拒否対象ファイルの同一性（dev+inode / volume+file index）。
-    /// パス比較では防げないハードリンク経由の読み取りを塞ぐ。
-    identities: Vec<handle::DirectoryId>,
 }
 
 fn deny_list(s: &ApiState) -> DenyList {
@@ -718,36 +716,51 @@ fn deny_list(s: &ApiState) -> DenyList {
     {
         files.push(canonical);
     }
-    // 同一性でも照合する：拒否ファイル群と、拒否ディレクトリ直下の通常ファイル。
-    let mut identity_paths: Vec<PathBuf> = files.clone();
-    for home in &homes {
-        if let Ok(entries) = std::fs::read_dir(home) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                    identity_paths.push(entry.path());
-                }
-            }
-        }
-    }
-    let mut identities: Vec<handle::DirectoryId> = Vec::new();
-    for path in identity_paths {
-        if let Ok(file) = std::fs::File::open(&path)
-            && let Some(id) = handle::file_identity(&file)
-            && !identities.contains(&id)
-        {
-            identities.push(id);
-        }
-    }
-    DenyList {
-        homes,
-        files,
-        identities,
-    }
+    DenyList { homes, files }
 }
 
 /// 開いたハンドルが拒否対象と同一ファイルか（ハードリンク対策）。
+/// リンク数が1の通常ファイルは照合自体を省略する（拒否リストの
+/// 毎回再構築を避ける）。リンク数が2以上のときだけ、拒否ファイル群と
+/// 拒否ディレクトリ配下（サブフォルダ含む）の同一性を照合する。
 fn denied_identity(deny: &DenyList, file: &std::fs::File) -> bool {
-    handle::file_identity(file).is_some_and(|id| deny.identities.contains(&id))
+    if handle::link_count(file) == Some(1) {
+        return false;
+    }
+    let Some(target) = handle::file_identity(file) else {
+        return false;
+    };
+    let mut candidates: Vec<PathBuf> = deny.files.clone();
+    // サブフォルダまで再帰するが、暴走防止に上限を置く。
+    // 上限超過時は照合未完了として安全側（拒否）に倒す。
+    const MAX_DENY_SCAN_ENTRIES: usize = 200_000;
+    let mut stack: Vec<PathBuf> = deny.homes.clone();
+    let mut scanned = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            scanned += 1;
+            if scanned > MAX_DENY_SCAN_ENTRIES {
+                return true;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                candidates.push(entry.path());
+            }
+        }
+    }
+    candidates.iter().any(|path| {
+        std::fs::File::open(path)
+            .ok()
+            .and_then(|candidate| handle::file_identity(&candidate))
+            .is_some_and(|id| id == target)
+    })
 }
 
 fn denied(deny: &DenyList, path: &Path) -> bool {
@@ -1036,7 +1049,14 @@ fn tool_list_dir(
         }
         let name = entry.name.to_string_lossy().into_owned();
         let child_rel = join_rel(rel, &name);
-        if resolve_entry(s, principal, deny, Operation::Read, root, &child_rel).is_none() {
+        let Some(child) = resolve_entry(s, principal, deny, Operation::Read, root, &child_rel)
+        else {
+            return;
+        };
+        // B-5: 拒否対象へのハードリンクは名前・サイズも出さない。
+        if !entry.is_directory
+            && handle::read(&child).is_ok_and(|file| denied_identity(deny, &file))
+        {
             return;
         }
         entries.push((
@@ -1170,7 +1190,7 @@ struct SearchWalk {
     /// 権限・令牌変更で立つ generation フラグ（走査はロック外のため）。
     cancel: Arc<AtomicBool>,
     /// ハードリンクでも同一ファイルなら除外するための同一性集合。
-    deny_identities: Vec<handle::DirectoryId>,
+    deny: DenyList,
 }
 
 impl SearchWalk {
@@ -1197,7 +1217,7 @@ impl SearchWalk {
         let Ok(mut file) = handle::read(target) else {
             return;
         };
-        if handle::file_identity(&file).is_some_and(|id| self.deny_identities.contains(&id)) {
+        if denied_identity(&self.deny, &file) {
             return;
         }
         if !file.metadata().is_ok_and(|m| m.is_file()) {
@@ -1377,7 +1397,7 @@ fn tool_search(
         truncated: false,
         deadline: Instant::now() + SEARCH_TIME_BUDGET,
         cancel,
-        deny_identities: deny.identities.clone(),
+        deny: deny.clone(),
     };
     walk.walk(s, principal, deny, root, &resolved, rel, 0);
     if walk.cancelled() {
@@ -2834,6 +2854,44 @@ mod tests {
                 .iter()
                 .all(|hit| hit["path"] != "linked-tokens.json"),
             "hard-linked token store must not be searched: {found}"
+        );
+        // C: 拒否ディレクトリのサブフォルダ内ファイルへのハードリンクも拒否。
+        let sub = env.dir.join("bridge").join("search-indexes");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("index.txt"), "subfolder secret\n").unwrap();
+        std::fs::hard_link(
+            sub.join("index.txt"),
+            env.dir.join("root").join("linked-index.txt"),
+        )
+        .unwrap();
+        let (code, resp) = tool_call(
+            &env,
+            &tokens.mcp,
+            "read_file",
+            json!({"root": "fixture", "path": "linked-index.txt"}),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(tool_text(&resp), "file access denied");
+        // B-5: list_dir にも名前が出ない。
+        let (code, resp) = tool_call(
+            &env,
+            &tokens.mcp,
+            "list_dir",
+            json!({"root": "fixture", "path": ""}),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let listed = tool_json(&resp);
+        assert!(
+            listed["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["name"] != "linked-index.txt"
+                    && entry["name"] != "linked-tokens.json"),
+            "hard links to denied files must not be listed: {listed}"
         );
     }
 
