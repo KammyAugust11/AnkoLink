@@ -265,6 +265,11 @@ impl ServiceController {
         api.set_legacy_api_enabled(desktop.legacy_api_enabled);
         api.set_mcp_enabled(desktop.mcp_enabled);
         api.set_mcp_allowed_hosts(desktop.mcp_allowed_hosts.clone());
+        if desktop.provider.kind == ProviderKind::CloudflareNamed
+            && !desktop.provider.hostname.trim().is_empty()
+        {
+            api.set_mcp_tunnel_hosts(vec![desktop.provider.hostname.clone()]);
+        }
         let exec_supported = crate::core::sandbox::platform_exec_supported();
         desktop.exec_enabled &= exec_supported;
         desktop.remote_approval_enabled &= exec_supported;
@@ -1492,6 +1497,26 @@ impl ServiceController {
         note: String,
         port: u16,
     ) {
+        // B-1: 現在の接続方式の公開ホスト名を MCP の自動許可へ反映する。
+        // observation.url は Tailscale / Tailscale Serve / Cloudflare の
+        // 公開 URL。Cloudflare Named は設定済み hostname も併せて許可する。
+        {
+            let mut tunnel_hosts: Vec<String> = Vec::new();
+            if let Some(host) = observation
+                .url
+                .as_deref()
+                .and_then(crate::core::api::host_from_url)
+            {
+                tunnel_hosts.push(host);
+            }
+            let provider = self.desktop_state().provider;
+            if provider.kind == ProviderKind::CloudflareNamed
+                && !provider.hostname.trim().is_empty()
+            {
+                tunnel_hosts.push(provider.hostname.clone());
+            }
+            self.api.set_mcp_tunnel_hosts(tunnel_hosts);
+        }
         let mut next = TunnelStatus {
             health,
             api_up,

@@ -216,6 +216,9 @@ struct Inner {
     legacy_enabled: AtomicBool,
     mcp_enabled: AtomicBool,
     mcp_allowed_hosts: RwLock<Vec<String>>,
+    /// 現在の接続方式（トンネル）の公開ホスト名。publish のたびに更新され、
+    /// 手動追加分とは別に自動で許可される（B-1）。
+    mcp_tunnel_hosts: RwLock<Vec<String>>,
     audit: Audit,
     options: ApiOptions,
     rate: Mutex<HashMap<String, (Instant, u64)>>,
@@ -256,6 +259,7 @@ impl ApiState {
                     legacy_enabled: AtomicBool::new(false),
                     mcp_enabled: AtomicBool::new(false),
                     mcp_allowed_hosts: RwLock::new(Vec::new()),
+                    mcp_tunnel_hosts: RwLock::new(Vec::new()),
                     audit,
                     options: ApiOptions::default(),
                     rate: Mutex::new(HashMap::new()),
@@ -296,6 +300,7 @@ impl ApiState {
                     legacy_enabled: AtomicBool::new(false),
                     mcp_enabled: AtomicBool::new(false),
                     mcp_allowed_hosts: RwLock::new(Vec::new()),
+                    mcp_tunnel_hosts: RwLock::new(Vec::new()),
                     audit,
                     options,
                     rate: Mutex::new(HashMap::new()),
@@ -343,6 +348,14 @@ impl ApiState {
     pub fn set_mcp_allowed_hosts(&self, hosts: Vec<String>) {
         *self.inner.mcp_allowed_hosts.write().unwrap() = normalize_allowed_hosts(hosts);
     }
+    /// 現在のトンネル公開ホスト名を自動許可分として差し替える。
+    /// 空リストで自動許可は消える（トンネル停止時）。
+    pub fn set_mcp_tunnel_hosts(&self, hosts: Vec<String>) {
+        *self.inner.mcp_tunnel_hosts.write().unwrap() = normalize_allowed_hosts(hosts);
+    }
+    pub fn mcp_tunnel_hosts(&self) -> Vec<String> {
+        self.inner.mcp_tunnel_hosts.read().unwrap().clone()
+    }
     /// Host ヘッダが MCP 許可リストに一致するか（DNS rebinding 対策：
     /// Origin と Host を揃えた攻撃者ドメインもここで落ちる）。
     pub(crate) fn mcp_host_allowed(&self, host_header: Option<&str>) -> bool {
@@ -353,6 +366,13 @@ impl ApiState {
             || self
                 .inner
                 .mcp_allowed_hosts
+                .read()
+                .unwrap()
+                .iter()
+                .any(|allowed| *allowed == host)
+            || self
+                .inner
+                .mcp_tunnel_hosts
                 .read()
                 .unwrap()
                 .iter()
@@ -672,6 +692,16 @@ pub(crate) fn normalize_allowed_hosts(hosts: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+/// 公開 URL（`https://host:port/path`）からホスト名だけを取り出す。
+pub(crate) fn host_from_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    normalize_host(authority)
 }
 
 /// MCP 端点专用前置：只接受唯一范围为 mcp 的令牌（见 AccessRuntime::authenticate_mcp_token），

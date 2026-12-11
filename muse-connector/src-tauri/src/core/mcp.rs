@@ -2738,6 +2738,26 @@ mod tests {
         )
         .await;
         assert_eq!(code, 403);
+        // B-1: トンネル公開ホストは自動許可され、差し替えで消える。
+        env.state
+            .set_mcp_tunnel_hosts(vec!["box.tail999.ts.net".to_string()]);
+        let (code, _) = send(
+            &env,
+            Some(&tokens.mcp),
+            body(),
+            discover(Some("box.tail999.ts.net:443"), None),
+        )
+        .await;
+        assert_eq!(code, 200);
+        env.state.set_mcp_tunnel_hosts(Vec::new());
+        let (code, _) = send(
+            &env,
+            Some(&tokens.mcp),
+            body(),
+            discover(Some("box.tail999.ts.net"), None),
+        )
+        .await;
+        assert_eq!(code, 403);
     }
 
     #[tokio::test]
